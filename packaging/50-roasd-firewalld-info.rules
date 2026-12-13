@@ -1,0 +1,8 @@
+// Allow local desktop users in the `wheel` group to perform read-only firewalld
+// status/port queries (`org.fedoraproject.FirewallD1.info`) for Roasd-Mobile M20 diagnostics.
+polkit.addRule(function(action, subject) {
+    if (action.id === "org.fedoraproject.FirewallD1.info" &&
+        subject.isInGroup("wheel")) {
+        return polkit.Result.YES;
+    }
+});
