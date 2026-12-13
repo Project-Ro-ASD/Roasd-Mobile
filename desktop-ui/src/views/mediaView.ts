@@ -130,6 +130,22 @@ export function renderMediaView(state: AppState): string {
             ${state.webcam.torchOn ? 'checked' : ''}
           />
         </div>
+
+        ${
+          state.webcam.active
+            ? `<div class="webcam-preview-wrap" id="webcam-preview-wrap">
+                <img
+                  id="webcam-live-img"
+                  class="webcam-preview-img"
+                  alt="Canlı Telefon Kamerası"
+                  hidden
+                />
+                <span class="webcam-preview-placeholder" id="webcam-preview-placeholder">
+                  Canlı görüntü bekleniyor…
+                </span>
+              </div>`
+            : ''
+        }
       </article>
 
       <article class="card">
@@ -234,7 +250,13 @@ export function renderMediaView(state: AppState): string {
           <h2>${icon('sliders', 18)} Uygulama Sesleri</h2>
           <p class="card-subtitle">Açık uygulamaların ses düzeyini ayrı ayrı ayarlayın</p>
         </div>
-        <button class="small outline" data-action="mixer-duck">Tümünü Kıs</button>
+        <div class="card-head-actions">
+          <button class="small outline" data-action="mixer-refresh">
+            ${icon('refresh', 13)} Yenile
+          </button>
+          <button class="small outline" data-action="mixer-unduck">Sesi Geri Aç</button>
+          <button class="small outline" data-action="mixer-duck">Tümünü Kıs</button>
+        </div>
       </div>
 
       ${
@@ -250,8 +272,8 @@ export function renderMediaView(state: AppState): string {
                       <input
                         type="range"
                         min="0"
-                        max="100"
-                        value="${stream.muted ? 0 : Math.min(100, pct)}"
+                        max="150"
+                        value="${stream.muted ? 0 : Math.min(150, pct)}"
                         data-action="mixer-volume"
                         data-stream-id="${stream.stream_id}"
                         aria-label="${escapeHtml(stream.app_name)} ses düzeyi"
@@ -283,25 +305,40 @@ export function renderMediaView(state: AppState): string {
         </div>
       </div>
 
-      <div class="shortcut-grid">
-        ${state.macros
-          .map(
-            (mac) => `
-            <button
-              type="button"
-              class="shortcut-tile"
-              data-action="macro-trigger"
-              data-id="${escapeHtml(mac.id)}"
-            >
-              <span class="shortcut-tile-main">
-                ${icon((mac.icon as IconName) || 'zap', 15)}
-                <span>${escapeHtml(mac.label)}</span>
-              </span>
-            </button>
-          `,
-          )
-          .join('')}
-      </div>
+      ${
+        state.macros.length === 0
+          ? `<p class="empty-note">Henüz kısayol tanımlanmadı.</p>`
+          : `<div class="shortcut-grid">
+              ${state.macros
+                .map(
+                  (mac) => `
+                  <div class="shortcut-tile-wrap">
+                    <button
+                      type="button"
+                      class="shortcut-tile"
+                      data-action="macro-trigger"
+                      data-id="${escapeHtml(mac.id)}"
+                    >
+                      <span class="shortcut-tile-main">
+                        ${icon((mac.icon as IconName) || 'zap', 15)}
+                        <span>${escapeHtml(mac.label)}</span>
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      class="small ghost shortcut-tile-del"
+                      data-action="macro-delete"
+                      data-id="${escapeHtml(mac.id)}"
+                      aria-label="${escapeHtml(mac.label)} kısayolunu sil"
+                    >
+                      ${icon('close', 13)}
+                    </button>
+                  </div>
+                `,
+                )
+                .join('')}
+            </div>`
+      }
 
       <details class="subtle-disclosure">
         <summary>Kısayol Ekle</summary>

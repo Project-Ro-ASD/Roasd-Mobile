@@ -40,7 +40,7 @@ import org.json.JSONObject
 data class ActivePortTunnel(
     val localPort: Int,
     val label: String,
-    val previewUrl: String,
+    val previewUrl: String? = null,
 )
 
 private val QuickSitePorts = listOf(3000, 5173, 8000, 8080)
@@ -52,7 +52,6 @@ fun LocalhostPreviewScreen(
 ) {
     val context = LocalContext.current
     val host by bridge.peerHostAddress.collectAsState()
-    val incoming by bridge.incomingEvents.collectAsState()
 
     var portText by remember { mutableStateOf("5173") }
     var tunnels by remember { mutableStateOf<List<ActivePortTunnel>>(emptyList()) }
@@ -66,34 +65,49 @@ fun LocalhostPreviewScreen(
         }
     }
 
-    LaunchedEffect(incoming) {
-        val env = incoming ?: return@LaunchedEffect
-        if (env.moduleId == FeatureModuleIds.M16_LOCALHOST_TUNNEL && env.type == "tunnel_control") {
-            val data = env.dataAsJsonObject()
-            val action = data.optString("action")
-            val port = data.optInt("local_port", 0)
-            val label = data.optString("label", "Site $port")
-            val previewUrl = data.optStringOrNull("preview_url") ?: "http://$host:$port"
-            when (action) {
-                "open" -> if (port > 0) {
-                    val item = ActivePortTunnel(port, label, previewUrl)
-                    tunnels = listOf(item) + tunnels.filterNot { it.localPort == port }
+    LaunchedEffect(Unit) {
+        bridge.sendJson(FeatureModuleIds.M16_LOCALHOST_TUNNEL, "tunnel_control") {
+            put("action", "list")
+            put("local_port", 0)
+            put("label", "")
+            put("preview_url", JSONObject.NULL)
+        }
+    }
+
+    LaunchedEffect(bridge) {
+        bridge.incomingEvents.collect { env ->
+            if (env.moduleId == FeatureModuleIds.M16_LOCALHOST_TUNNEL && env.type == "tunnel_control") {
+                val data = env.dataAsJsonObject()
+                val action = data.optString("action")
+                val port = data.optInt("local_port", 0)
+                val label = data.optString("label").ifBlank { "Site $port" }
+                val rawPreviewUrl = data.optStringOrNull("preview_url")?.takeIf { it.isNotBlank() }
+                val publicPort = data.optInt("public_port", 0)
+                val resolvedUrl = when {
+                    rawPreviewUrl != null -> rawPreviewUrl
+                    publicPort > 0 && host.isNotBlank() -> "http://$host:$publicPort"
+                    else -> null
                 }
-                "close" -> tunnels = tunnels.filterNot { it.localPort == port }
+                when (action) {
+                    "open", "list" -> if (port > 0) {
+                        val item = ActivePortTunnel(port, label, resolvedUrl)
+                        tunnels = listOf(item) + tunnels.filterNot { it.localPort == port }
+                    }
+                    "close" -> tunnels = tunnels.filterNot { it.localPort == port }
+                }
             }
         }
     }
 
     fun requestOpenTunnel(port: Int) {
-        val preview = "http://${host.ifBlank { "127.0.0.1" }}:$port"
         val label = "Site $port"
         bridge.sendJson(FeatureModuleIds.M16_LOCALHOST_TUNNEL, "tunnel_control") {
             put("action", "open")
             put("local_port", port)
             put("label", label)
-            put("preview_url", preview)
+            put("preview_url", JSONObject.NULL)
         }
-        tunnels = listOf(ActivePortTunnel(port, label, preview)) + tunnels.filterNot { it.localPort == port }
+        tunnels = listOf(ActivePortTunnel(port, label, previewUrl = null)) + tunnels.filterNot { it.localPort == port }
     }
 
     fun requestCloseTunnel(port: Int) {
@@ -170,10 +184,15 @@ fun LocalhostPreviewScreen(
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
                         )
+                        val resolvedPreviewUrl = tunnel.previewUrl
                         Text(
-                            text = tunnel.previewUrl,
+                            text = resolvedPreviewUrl ?: "Açılıyor...",
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.primary,
+                            color = if (resolvedPreviewUrl != null) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -185,7 +204,8 @@ fun LocalhostPreviewScreen(
                             CleanActionButton(
                                 label = "Önizle",
                                 modifier = Modifier.weight(1f),
-                                onClick = { openUrlInBrowser(tunnel.previewUrl) },
+                                enabled = resolvedPreviewUrl != null,
+                                onClick = { resolvedPreviewUrl?.let { openUrlInBrowser(it) } },
                             )
                             CleanActionButton(
                                 label = "Durdur",

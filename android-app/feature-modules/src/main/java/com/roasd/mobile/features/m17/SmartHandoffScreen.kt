@@ -16,7 +16,6 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -50,24 +49,24 @@ fun SmartHandoffScreen(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
-    val incoming by bridge.incomingEvents.collectAsState()
 
     var urlInput by remember { mutableStateOf("") }
     var readingQueue by remember { mutableStateOf<List<HandoffReadingItem>>(emptyList()) }
 
-    LaunchedEffect(incoming) {
-        val env = incoming ?: return@LaunchedEffect
-        if (env.moduleId == FeatureModuleIds.M17_SMART_HANDOFF && env.type == "handoff_item") {
-            val data = env.dataAsJsonObject()
-            val item = HandoffReadingItem(
-                itemId = data.optString("item_id", UUID.randomUUID().toString()),
-                url = data.optString("url"),
-                title = data.optString("title", "Paylaşılan bağlantı"),
-                mediaTimestampSecs = data.optLongOrNull("media_timestamp_secs"),
-                queueForLater = data.optBoolean("queue_for_later", true),
-            )
-            if (item.url.isNotBlank()) {
-                readingQueue = listOf(item) + readingQueue.filterNot { it.itemId == item.itemId }
+    LaunchedEffect(bridge) {
+        bridge.incomingEvents.collect { env ->
+            if (env.moduleId == FeatureModuleIds.M17_SMART_HANDOFF && env.type == "handoff_item") {
+                val data = env.dataAsJsonObject()
+                val item = HandoffReadingItem(
+                    itemId = data.optString("item_id", UUID.randomUUID().toString()),
+                    url = data.optString("url"),
+                    title = data.optString("title", "Paylaşılan bağlantı"),
+                    mediaTimestampSecs = data.optLongOrNull("media_timestamp_secs"),
+                    queueForLater = data.optBoolean("queue_for_later", true),
+                )
+                if (item.url.isNotBlank()) {
+                    readingQueue = listOf(item) + readingQueue.filterNot { it.itemId == item.itemId }
+                }
             }
         }
     }

@@ -184,7 +184,15 @@ fn upsert_query_param(
 }
 
 async fn open_with_xdg(url: &str) -> bool {
-    match Command::new("xdg-open").arg(url).spawn() {
+    use std::process::Stdio;
+    match Command::new("xdg-open")
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(false)
+        .spawn()
+    {
         Ok(_) => {
             info!(url = %url, "Opened handoff URL via xdg-open");
             true
@@ -197,27 +205,17 @@ async fn open_with_xdg(url: &str) -> bool {
 }
 
 async fn notify_handoff_prompt(title: &str, url: &str, queued: bool) {
-    let header = if queued {
-        "Saved to Reading Queue"
-    } else {
-        "Handoff Ready from S24 FE"
-    };
-    let label = if title.trim().is_empty() { url } else { title };
-    let body = if queued {
-        format!("{label}\nSaved offline for later reading.")
-    } else {
-        format!("{label}\nOpen from Roasd-Mobile panel ({url})")
-    };
-    let _ = Command::new("notify-send")
-        .args([
-            "--app-name",
-            "Roasd-Mobile",
-            "--urgency=normal",
-            header,
-            &body,
-        ])
-        .status()
+    if queued {
+        let label = if title.trim().is_empty() { url } else { title };
+        crate::desktop_notify(
+            "normal",
+            "Okuma Listesine Eklendi",
+            &format!("{label}\nDaha sonra okumak için kaydedildi."),
+        )
         .await;
+    } else {
+        crate::desktop_notify("normal", "Bağlantı Açıldı", url).await;
+    }
 }
 
 #[async_trait]
@@ -288,17 +286,26 @@ impl RoasdModule for SmartHandoffModule {
                     }
                 }
 
-                // Non-intrusive notification prompt instead of auto-launching browser.
+                if !*queue_for_later {
+                    // Instant handoff: open immediately in desktop browser + notify user.
+                    let launched = open_with_xdg(&item.resolved_url).await;
+                    if launched {
+                        self.state.write().await.opened_count += 1;
+                    }
+                }
                 notify_handoff_prompt(&item.title, &item.resolved_url, *queue_for_later).await;
                 let _ = ctx.event_tx.send(DaemonEvent::SystemAlert {
                     severity: "info".into(),
                     title: if *queue_for_later {
-                        "Added to Reading Queue".into()
+                        "Okuma Listesine Eklendi".into()
                     } else {
-                        "Handoff Ready".into()
+                        "Bağlantı Açıldı".into()
                     },
                     message: format!("{} ({})", item.title, item.resolved_url),
                 });
+                let _ = ctx
+                    .event_tx
+                    .send(DaemonEvent::ModuleStatusUpdated(self.status().await));
 
                 Ok(None)
             }
@@ -346,35 +353,66 @@ impl RoasdModule for SmartHandoffModule {
         ctx: &ModuleContext,
     ) -> ProtoResult<serde_json::Value> {
         match action {
-            "open_handoff" => {
-                let target_url = if let Some(id_str) = params.get("item_id").and_then(|v| v.as_str()) {
-                    let target_id = Uuid::parse_str(id_str)
-                        .map_err(|e| ProtoError::Module(format!("invalid item_id UUID: {e}")))?;
-                    let mut st = self.state.write().await;
-                    if let Some(pos) = st.pending_handoffs.iter().position(|x| x.item_id == target_id) {
-                        let item = st.pending_handoffs.remove(pos).unwrap();
-                        st.opened_count += 1;
-                        item.resolved_url
-                    } else if let Some(item) = st.reading_queue.iter_mut().find(|x| x.item_id == target_id) {
-                        item.read = true;
-                        let url = item.resolved_url.clone();
-                        st.opened_count += 1;
-                        st.persist_queue();
-                        url
+            "open_handoff" | "open_item" => {
+                let id_opt = params
+                    .get("item_id")
+                    .or_else(|| params.get("id"))
+                    .and_then(|v| v.as_str());
+                let url_opt = params.get("url").and_then(|v| v.as_str());
+
+                let target_url: Option<String> = if let Some(id_str) = id_opt {
+                    if let Ok(target_id) = Uuid::parse_str(id_str) {
+                        let mut st = self.state.write().await;
+                        if let Some(pos) = st.pending_handoffs.iter().position(|x| x.item_id == target_id) {
+                            let item = st.pending_handoffs.remove(pos).unwrap();
+                            st.opened_count += 1;
+                            Some(item.resolved_url)
+                        } else if let Some(item) = st.reading_queue.iter_mut().find(|x| x.item_id == target_id) {
+                            item.read = true;
+                            let url = item.resolved_url.clone();
+                            st.opened_count += 1;
+                            st.persist_queue();
+                            Some(url)
+                        } else {
+                            None
+                        }
                     } else {
-                        return Err(ProtoError::Module("handoff item not found".into()));
+                        // Fallback: match by URL or open directly if id_str is itself a URL.
+                        let mut st = self.state.write().await;
+                        if let Some(item) = st
+                            .reading_queue
+                            .iter_mut()
+                            .find(|x| x.resolved_url == id_str || x.original_url == id_str)
+                        {
+                            item.read = true;
+                            let url = item.resolved_url.clone();
+                            st.opened_count += 1;
+                            st.persist_queue();
+                            Some(url)
+                        } else if id_str.starts_with("http://") || id_str.starts_with("https://") {
+                            st.opened_count += 1;
+                            Some(id_str.to_string())
+                        } else {
+                            None
+                        }
                     }
-                } else if let Some(url) = params.get("url").and_then(|v| v.as_str()) {
-                    let ts = params.get("media_timestamp_secs").and_then(|v| v.as_u64());
-                    let resolved = build_timestamped_url(url, ts);
-                    self.state.write().await.opened_count += 1;
-                    resolved
                 } else {
-                    return Err(ProtoError::Module("missing 'item_id' or 'url'".into()));
+                    None
                 };
 
-                let launched = open_with_xdg(&target_url).await;
-                Ok(json!({ "opened": launched, "url": target_url }))
+                let target_url = target_url.or_else(|| {
+                    url_opt.map(|url| {
+                        let ts = params.get("media_timestamp_secs").and_then(|v| v.as_u64());
+                        build_timestamped_url(url, ts)
+                    })
+                });
+
+                let Some(url) = target_url else {
+                    return Ok(json!({ "ok": false, "opened": false, "reason": "not_found" }));
+                };
+
+                let launched = open_with_xdg(&url).await;
+                Ok(json!({ "ok": true, "opened": launched, "url": url }))
             }
             "queue_item" => {
                 let url = params
@@ -405,29 +443,48 @@ impl RoasdModule for SmartHandoffModule {
                 Ok(serde_json::to_value(item)?)
             }
             "mark_read" => {
-                let id_str = params
+                let id_opt = params
                     .get("item_id")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| ProtoError::Module("missing 'item_id'".into()))?;
-                let target_id = Uuid::parse_str(id_str)
-                    .map_err(|e| ProtoError::Module(format!("invalid item_id UUID: {e}")))?;
+                    .or_else(|| params.get("id"))
+                    .and_then(|v| v.as_str());
+                let url_opt = params.get("url").and_then(|v| v.as_str());
                 let read = params.get("read").and_then(|v| v.as_bool()).unwrap_or(true);
                 let mut st = self.state.write().await;
-                if let Some(item) = st.reading_queue.iter_mut().find(|x| x.item_id == target_id) {
-                    item.read = read;
-                    st.persist_queue();
-                    Ok(json!({ "updated": true, "item_id": target_id, "read": read }))
+                let matched = if let Some(id_str) = id_opt {
+                    if let Ok(target_id) = Uuid::parse_str(id_str) {
+                        st.reading_queue.iter_mut().find(|x| x.item_id == target_id)
+                    } else {
+                        st.reading_queue
+                            .iter_mut()
+                            .find(|x| x.resolved_url == id_str || x.original_url == id_str)
+                    }
+                } else if let Some(url) = url_opt {
+                    st.reading_queue
+                        .iter_mut()
+                        .find(|x| x.resolved_url == url || x.original_url == url)
                 } else {
-                    Err(ProtoError::Module("reading queue item not found".into()))
+                    None
+                };
+                if let Some(item) = matched {
+                    item.read = read;
+                    let item_id = item.item_id;
+                    st.persist_queue();
+                    Ok(json!({ "ok": true, "updated": true, "item_id": item_id, "read": read }))
+                } else {
+                    Ok(json!({ "ok": false, "updated": false, "reason": "not_found" }))
                 }
             }
             "remove_queue_item" => {
-                let id_str = params
+                let Some(id_str) = params
                     .get("item_id")
+                    .or_else(|| params.get("id"))
                     .and_then(|v| v.as_str())
-                    .ok_or_else(|| ProtoError::Module("missing 'item_id'".into()))?;
-                let target_id = Uuid::parse_str(id_str)
-                    .map_err(|e| ProtoError::Module(format!("invalid item_id UUID: {e}")))?;
+                else {
+                    return Ok(json!({ "ok": false, "removed": false, "reason": "not_found" }));
+                };
+                let Ok(target_id) = Uuid::parse_str(id_str) else {
+                    return Ok(json!({ "ok": false, "removed": false, "reason": "not_found" }));
+                };
                 let mut st = self.state.write().await;
                 let before = st.reading_queue.len();
                 st.reading_queue.retain(|x| x.item_id != target_id);
@@ -435,7 +492,7 @@ impl RoasdModule for SmartHandoffModule {
                 if removed {
                     st.persist_queue();
                 }
-                Ok(json!({ "removed": removed, "item_id": target_id }))
+                Ok(json!({ "ok": true, "removed": removed, "item_id": target_id }))
             }
             "list_queue" => {
                 let st = self.state.read().await;

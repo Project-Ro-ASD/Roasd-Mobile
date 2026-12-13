@@ -5,10 +5,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Result;
+use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use roasd_proto::{DeviceInfo, ModuleId, ModuleStatus, TransportKind};
@@ -52,6 +53,9 @@ pub async fn run_http_api(
         .route("/api/modules", get(get_modules))
         .route("/api/modules/:id/action", post(post_module_action))
         .route("/api/pairing/qr", get(get_pairing_qr))
+        .route("/api/v1/pairing/qr", get(get_pairing_qr))
+        .route("/api/v1/webcam/frame.jpg", get(get_webcam_frame))
+        .route("/api/webcam/frame.jpg", get(get_webcam_frame))
         .route("/ws", get(ws_handler))
         .layer(cors)
         .with_state(state);
@@ -148,11 +152,42 @@ async fn get_pairing_qr(State(state): State<Arc<DaemonState>>) -> impl IntoRespo
         )
         .await
     {
-        Ok(signed) => (StatusCode::OK, Json(serde_json::to_value(signed.payload).unwrap_or_default())),
+        Ok(signed) => {
+            // Return both top-level PairingQrPayload fields (for existing UI compatibility)
+            // and the full SignedPairingQr envelope (`session_id`, `payload`, `signature_b64`, `payload_sha256`, `qr_uri`).
+            let payload_val = serde_json::to_value(&signed.payload).unwrap_or_default();
+            let mut body = payload_val.clone();
+            if let Some(map) = body.as_object_mut() {
+                map.insert("session_id".to_string(), serde_json::json!(signed.session_id));
+                map.insert("payload".to_string(), payload_val);
+                map.insert(
+                    "signature_b64".to_string(),
+                    serde_json::json!(signed.signature_b64),
+                );
+                map.insert(
+                    "payload_sha256".to_string(),
+                    serde_json::json!(signed.payload_sha256),
+                );
+                map.insert("qr_uri".to_string(), serde_json::json!(signed.qr_uri));
+            }
+            (StatusCode::OK, Json(body))
+        }
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": err.to_string() })),
         ),
+    }
+}
+
+async fn get_webcam_frame() -> Response {
+    match roasd_media::m07_webcam::latest_webcam_jpeg() {
+        Some(bytes) if !bytes.is_empty() => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "image/jpeg")
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(Body::from(bytes))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        _ => StatusCode::NO_CONTENT.into_response(),
     }
 }
 

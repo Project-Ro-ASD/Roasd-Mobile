@@ -65,6 +65,13 @@ object RoasdNotificationBridge {
 
     private val replyHandles = ConcurrentHashMap<String, ReplyActionHandle>()
 
+    @Volatile
+    private var cancelNotificationCallback: ((String) -> Unit)? = null
+
+    fun registerCancelHandler(handler: ((String) -> Unit)?) {
+        cancelNotificationCallback = handler
+    }
+
     fun setAutoOtpCapture(enabled: Boolean) {
         _autoOtpCapture.value = enabled
     }
@@ -296,6 +303,18 @@ object RoasdNotificationBridge {
                     val replyText = data.optString("reply_text")
                     if (notifId.isNotBlank() && replyText.isNotBlank()) {
                         sendInlineReply(context, notifId, replyText, bridge = null)
+                    }
+                    Unit
+                }
+                "notification_event" -> {
+                    val dismissed = data.optBoolean("dismissed", false)
+                    val notifId = data.optString("notif_id")
+                    if (dismissed && notifId.isNotBlank()) {
+                        replyHandles.remove(notifId)
+                        _notifications.value = _notifications.value.map {
+                            if (it.notifId == notifId) it.copy(dismissed = true) else it
+                        }
+                        runCatching { cancelNotificationCallback?.invoke(notifId) }
                     }
                     Unit
                 }

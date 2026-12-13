@@ -78,6 +78,11 @@ object TouchpadGestureMath {
     const val WORKSPACE_SWIPE_THRESHOLD_PX: Float = 120f
     const val TAP_MAX_MOVEMENT_PX: Float = 18f
     const val TAP_MAX_DURATION_MS: Long = 220L
+    const val POINTER_DEADZONE_PX: Float = 14f
+    const val POINTER_FLUSH_INTERVAL_MS: Long = 25L
+    const val SCROLL_FACTOR: Float = 0.35f
+    const val SCROLL_FLUSH_INTERVAL_MS: Long = 35L
+    const val GYRO_THROTTLE_MS: Long = 30L
     const val PINCH_DELTA_THRESHOLD: Float = 0.08f
     const val MAX_LASER_ANGLE_DEG: Float = 60f
 
@@ -150,16 +155,19 @@ class GyroLaserController(
 
     val hasGyroscope: Boolean = gyroSensor != null
     private var lastTimestampNs: Long = 0L
+    private var lastEmitMs: Long = 0L
 
     fun startLaser() {
         val sensor = gyroSensor ?: return
         lastTimestampNs = 0L
+        lastEmitMs = 0L
         _orientation.value = GyroOrientation(laserActive = true)
         runCatching { sensorManager?.registerListener(this, sensor, SensorManager.SENSOR_DELAY_GAME) }
         emitOrientation(_orientation.value)
     }
 
     fun recenter() {
+        lastEmitMs = 0L
         val next = GyroOrientation(laserActive = _orientation.value.laserActive)
         _orientation.value = next
         emitOrientation(next)
@@ -189,7 +197,11 @@ class GyroLaserController(
             dtSeconds = dtSec,
         )
         _orientation.value = updated
-        emitOrientation(updated)
+        val nowMs = System.currentTimeMillis()
+        if (nowMs - lastEmitMs >= TouchpadGestureMath.GYRO_THROTTLE_MS) {
+            lastEmitMs = nowMs
+            emitOrientation(updated)
+        }
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
@@ -266,10 +278,48 @@ fun WaylandTouchpadScreen(
                             val downTime = System.currentTimeMillis()
                             var maxFingers = 0
                             var totalDistance = 0f
+                            var deadzonePassed = false
+                            var accDx = 0f
+                            var accDy = 0f
+                            var lastPointerFlushMs = downTime
+                            var accScrollX = 0f
+                            var accScrollY = 0f
+                            var lastScrollFlushMs = downTime
                             var threeFingerDx = 0f
                             var threeFingerDy = 0f
                             var threeFingerFired = false
                             var prevPinchSpan = 0f
+
+                            fun flushPointer(force: Boolean) {
+                                if (accDx == 0f && accDy == 0f) return
+                                val now = System.currentTimeMillis()
+                                if (!force && now - lastPointerFlushMs < TouchpadGestureMath.POINTER_FLUSH_INTERVAL_MS) {
+                                    return
+                                }
+                                val (dx, dy) = TouchpadGestureMath.computePointerDelta(accDx, accDy, sensitivity)
+                                sendPointer(PointerEventPacket(dx = dx, dy = dy, fingers = 1))
+                                accDx = 0f
+                                accDy = 0f
+                                lastPointerFlushMs = now
+                            }
+
+                            fun flushScroll(force: Boolean) {
+                                if (accScrollX == 0f && accScrollY == 0f) return
+                                val now = System.currentTimeMillis()
+                                if (!force && now - lastScrollFlushMs < TouchpadGestureMath.SCROLL_FLUSH_INTERVAL_MS) {
+                                    return
+                                }
+                                sendPointer(
+                                    PointerEventPacket(
+                                        scrollX = accScrollX * TouchpadGestureMath.SCROLL_FACTOR,
+                                        scrollY = accScrollY * TouchpadGestureMath.SCROLL_FACTOR,
+                                        fingers = 2,
+                                    ),
+                                )
+                                accScrollX = 0f
+                                accScrollY = 0f
+                                lastScrollFlushMs = now
+                            }
 
                             while (true) {
                                 val event = awaitPointerEvent()
@@ -284,17 +334,26 @@ fun WaylandTouchpadScreen(
                                         val delta = c.position - c.previousPosition
                                         if (delta.x != 0f || delta.y != 0f) {
                                             totalDistance += hypot(delta.x.toDouble(), delta.y.toDouble()).toFloat()
-                                            val (dx, dy) = TouchpadGestureMath.computePointerDelta(
-                                                delta.x,
-                                                delta.y,
-                                                sensitivity,
-                                            )
-                                            sendPointer(PointerEventPacket(dx = dx, dy = dy, fingers = 1))
-                                            lastGestureLabel = "İmleç hareket ediyor"
+                                            if (!deadzonePassed && totalDistance >= TouchpadGestureMath.POINTER_DEADZONE_PX) {
+                                                deadzonePassed = true
+                                                lastPointerFlushMs = System.currentTimeMillis()
+                                            }
+                                            if (deadzonePassed) {
+                                                accDx += delta.x
+                                                accDy += delta.y
+                                                flushPointer(force = false)
+                                                lastGestureLabel = "İmleç hareket ediyor"
+                                            }
                                             c.consume()
                                         }
                                     }
                                     2 -> {
+                                        if (deadzonePassed) {
+                                            flushPointer(force = true)
+                                        } else {
+                                            accDx = 0f
+                                            accDy = 0f
+                                        }
                                         val p0 = pressed[0]
                                         val p1 = pressed[1]
                                         val avgDx = ((p0.position.x - p0.previousPosition.x) +
@@ -310,6 +369,7 @@ fun WaylandTouchpadScreen(
                                         prevPinchSpan = span
 
                                         if (abs(pinchDelta) >= TouchpadGestureMath.PINCH_DELTA_THRESHOLD) {
+                                            flushScroll(force = true)
                                             sendPointer(
                                                 PointerEventPacket(
                                                     scrollY = pinchDelta,
@@ -320,13 +380,9 @@ fun WaylandTouchpadScreen(
                                             lastGestureLabel = if (pinchDelta > 0f) "Yakınlaştırılıyor" else "Uzaklaştırılıyor"
                                         } else if (abs(avgDx) > 0.5f || abs(avgDy) > 0.5f) {
                                             totalDistance += hypot(avgDx.toDouble(), avgDy.toDouble()).toFloat()
-                                            sendPointer(
-                                                PointerEventPacket(
-                                                    scrollX = avgDx * 0.6f,
-                                                    scrollY = avgDy * 0.6f,
-                                                    fingers = 2,
-                                                ),
-                                            )
+                                            accScrollX += avgDx
+                                            accScrollY += avgDy
+                                            flushScroll(force = false)
                                             lastGestureLabel = "Sayfa kaydırılıyor"
                                         }
                                         p0.consume()
@@ -358,6 +414,11 @@ fun WaylandTouchpadScreen(
                                     }
                                 }
                             }
+
+                            if (deadzonePassed) {
+                                flushPointer(force = true)
+                            }
+                            flushScroll(force = true)
 
                             val elapsed = System.currentTimeMillis() - downTime
                             val tap = TouchpadGestureMath.classifyTapGesture(maxFingers, totalDistance, elapsed)

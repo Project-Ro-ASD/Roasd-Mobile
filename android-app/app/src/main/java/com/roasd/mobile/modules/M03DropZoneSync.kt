@@ -93,12 +93,21 @@ class M03DropZoneSync(
             }
 
             runCatching {
-                val publicScreenshots = File(
+                val picturesScreenshots = File(
                     Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
                     "Screenshots"
                 )
-                if (publicScreenshots.exists() && publicScreenshots.canRead()) {
-                    watchedDirs["Screenshots"] = publicScreenshots
+                val dcimScreenshots = File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM),
+                    "Screenshots"
+                )
+                val resolvedScreenshots = when {
+                    picturesScreenshots.exists() && picturesScreenshots.canRead() -> picturesScreenshots
+                    dcimScreenshots.exists() && dcimScreenshots.canRead() -> dcimScreenshots
+                    else -> null
+                }
+                if (resolvedScreenshots != null) {
+                    watchedDirs["Screenshots"] = resolvedScreenshots
                 }
             }
 

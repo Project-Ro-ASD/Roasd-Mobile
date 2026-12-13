@@ -45,6 +45,7 @@ fun PairingDiagnosticsScreen(
 ) {
     var showManualIp by remember { mutableStateOf(false) }
     var hostInput by remember { mutableStateOf(transportStatus.peerHost ?: "192.168.1.106") }
+    var pairingCodeInput by remember { mutableStateOf("") }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -208,6 +209,39 @@ fun PairingDiagnosticsScreen(
                         shape = RoundedCornerShape(10.dp)
                     ) {
                         Text("IP ile Bağlan")
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+                    OutlinedTextField(
+                        value = pairingCodeInput,
+                        onValueChange = { pairingCodeInput = it },
+                        label = { Text("Eşleştirme Bağlantısı") },
+                        placeholder = { Text("roasd://pair?...") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Button(
+                        onClick = {
+                            val trimmed = pairingCodeInput.trim()
+                            if (trimmed.isNotEmpty()) {
+                                onPairFromQr(trimmed)
+                                pairingCodeInput = ""
+                            }
+                        },
+                        enabled = pairingCodeInput.isNotBlank(),
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("Eşleştirme Koduyla Bağlan")
+                    }
+                    if (pairingState.pairingStatusMessage.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = pairingState.pairingStatusMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
 

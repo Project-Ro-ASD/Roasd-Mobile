@@ -1,10 +1,16 @@
 package com.roasd.mobile.features.m15
 
+import android.Manifest
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.os.BatteryManager
+import android.os.Build
+import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.roasd.mobile.features.bridge.FeatureBridge
 import com.roasd.mobile.features.bridge.FeatureModuleIds
@@ -117,6 +123,38 @@ data class BatteryMonitorUiState(
 )
 
 /**
+ * Shared persisted Battery Guard settings accessible by both `BatteryThermalMonitor`
+ * and `:app`'s `RoasdCoreService`.
+ */
+object BatteryGuardPrefs {
+    private const val PREFS_NAME = "roasd_battery_guard_prefs"
+    private const val KEY_ENABLED = "charge_guard_enabled"
+    private const val KEY_LIMIT = "charge_limit_percent"
+
+    fun isEnabled(context: Context): Boolean = runCatching {
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_ENABLED, true)
+    }.getOrDefault(true)
+
+    fun getLimitPercent(context: Context): Int = runCatching {
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getInt(KEY_LIMIT, 80)
+            .coerceIn(70, 95)
+    }.getOrDefault(80)
+
+    fun save(context: Context, enabled: Boolean, limitPercent: Int) {
+        val clamped = limitPercent.coerceIn(70, 95)
+        runCatching {
+            context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_ENABLED, enabled)
+                .putInt(KEY_LIMIT, clamped)
+                .apply()
+        }
+    }
+}
+
+/**
  * Live `BatteryManager` + Thermal + Charge Guard monitor hardened for Android 14–17.
  */
 class BatteryThermalMonitor(
@@ -128,7 +166,12 @@ class BatteryThermalMonitor(
         runCatching { appContext.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager }.getOrNull()
     private val evaluator = BatteryGuardEvaluator()
 
-    private val _state = MutableStateFlow(BatteryMonitorUiState())
+    private val _state = MutableStateFlow(
+        BatteryMonitorUiState(
+            chargeGuardEnabled = BatteryGuardPrefs.isEnabled(appContext),
+            chargeLimitPercent = BatteryGuardPrefs.getLimitPercent(appContext),
+        )
+    )
     val state: StateFlow<BatteryMonitorUiState> = _state.asStateFlow()
 
     @Volatile
@@ -137,6 +180,7 @@ class BatteryThermalMonitor(
     fun setChargeGuard(enabled: Boolean, limitPercent: Int = _state.value.chargeLimitPercent) {
         val clamped = limitPercent.coerceIn(70, 95)
         evaluator.reset()
+        BatteryGuardPrefs.save(appContext, enabled, clamped)
         _state.value = _state.value.copy(
             chargeGuardEnabled = enabled,
             chargeLimitPercent = clamped,
@@ -209,6 +253,16 @@ class BatteryThermalMonitor(
                     chargeLimitPercent = if (data.isNull("charge_limit_percent")) null else data.optInt("charge_limit_percent"),
                 )
                 _state.value = _state.value.copy(laptop = laptopSnap)
+            } else if (role == "phone" && data.has("charge_limit_percent") && !data.isNull("charge_limit_percent")) {
+                val remoteLimit = data.optInt("charge_limit_percent", 80)
+                val enabled = remoteLimit < 100
+                val clamped = remoteLimit.coerceIn(70, 95)
+                BatteryGuardPrefs.save(appContext, enabled, clamped)
+                evaluator.reset()
+                _state.value = _state.value.copy(
+                    chargeGuardEnabled = enabled,
+                    chargeLimitPercent = clamped,
+                )
             }
         }
     }
@@ -254,6 +308,10 @@ class BatteryThermalMonitor(
                 guardEvaluation = evaluation,
             )
 
+            if (evaluation.shouldNotifyNow) {
+                postBatteryAlertNotification(evaluation)
+            }
+
             runCatching {
                 bridge.sendJson(FeatureModuleIds.M15_BATTERY_THERMAL, "battery_telemetry") {
                     put("device_role", "phone")
@@ -262,9 +320,46 @@ class BatteryThermalMonitor(
                     put("current_ma", snapshot.currentMa)
                     put("voltage_mv", snapshot.voltageMv)
                     put("temperature_c", snapshot.temperatureC.toDouble())
-                    put("charge_limit_percent", snapshot.chargeLimitPercent ?: JSONObject.NULL)
+                    put("charge_limit_percent", snapshot.chargeLimitPercent ?: 100)
                 }
             }
+        }
+    }
+
+    private fun postBatteryAlertNotification(evaluation: BatteryGuardEvaluation) {
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(appContext, Manifest.permission.POST_NOTIFICATIONS) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                return
+            }
+            val nm = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            val channelId = "roasd_battery_guard"
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val channel = NotificationChannel(
+                    channelId,
+                    "Pil Koruması",
+                    NotificationManager.IMPORTANCE_HIGH,
+                ).apply {
+                    description = "Şarj sınırı ve sıcaklık uyarıları"
+                }
+                nm.createNotificationChannel(channel)
+            }
+            val title = when (evaluation.alertKind) {
+                BatteryGuardAlertKind.OVERHEAT -> "Yüksek Pil Sıcaklığı"
+                BatteryGuardAlertKind.CHARGE_LIMIT_REACHED -> "Şarj Sınırına Ulaşıldı"
+                BatteryGuardAlertKind.LOW_BATTERY -> "Düşük Pil Uyarısı"
+                BatteryGuardAlertKind.NONE -> return
+            }
+            val notification = NotificationCompat.Builder(appContext, channelId)
+                .setSmallIcon(android.R.drawable.ic_dialog_info)
+                .setContentTitle(title)
+                .setContentText(evaluation.message)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setAutoCancel(true)
+                .build()
+            nm.notify(47915 + evaluation.alertKind.ordinal, notification)
         }
     }
 }

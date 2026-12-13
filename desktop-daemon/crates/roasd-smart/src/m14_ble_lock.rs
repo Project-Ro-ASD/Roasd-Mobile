@@ -209,10 +209,12 @@ struct BleLockState {
     enabled: bool,
     running: bool,
     auto_lock_enabled: bool,
+    biometric_required: bool,
     session_locked: bool,
     tracker: RssiHysteresisTracker,
     last_raw_rssi: Option<i16>,
     last_seen: Option<DateTime<Utc>>,
+    samples_received: u64,
     peer_public_keys: HashMap<String, String>,
     pending_challenge: Option<UnlockChallenge>,
     lock_count: u64,
@@ -227,10 +229,12 @@ impl Default for BleLockState {
             running: false,
             // Opt-in only: the desktop is NEVER auto-locked until the user turns on Yakınlık Kilidi.
             auto_lock_enabled: false,
+            biometric_required: true,
             session_locked: false,
             tracker: RssiHysteresisTracker::new(ProximityThresholds::default()),
             last_raw_rssi: None,
             last_seen: None,
+            samples_received: 0,
             peer_public_keys: HashMap::new(),
             pending_challenge: None,
             lock_count: 0,
@@ -307,8 +311,20 @@ pub fn verify_biometric_signature(
 }
 
 async fn run_loginctl(action: &str) -> bool {
-    if crate::run_status_timeout("loginctl", [action], 4000).await {
-        info!(action = action, "Executed loginctl session action");
+    let session_id = std::env::var("XDG_SESSION_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let ok = if let Some(ref sid) = session_id {
+        crate::run_status_timeout("loginctl", [action, sid.as_str()], 4000).await
+            || crate::run_status_timeout("loginctl", [action], 4000).await
+    } else {
+        crate::run_status_timeout("loginctl", [action], 4000).await
+    };
+
+    if ok {
+        info!(action = action, session_id = ?session_id, "Executed loginctl session action");
         true
     } else {
         debug!(action = action, "loginctl unavailable, failed, or timed out");
@@ -345,7 +361,12 @@ impl RoasdModule for BleProximityLockModule {
                     _ = tick.tick() => {
                         let timed_out = {
                             let mut st = state.write().await;
-                            if !st.running || !st.enabled || !st.auto_lock_enabled || st.session_locked {
+                            if !st.running
+                                || !st.enabled
+                                || !st.auto_lock_enabled
+                                || st.session_locked
+                                || st.samples_received == 0
+                            {
                                 false
                             } else if let Some(last) = st.last_seen {
                                 let elapsed = (Utc::now() - last).num_seconds();
@@ -409,6 +430,7 @@ impl RoasdModule for BleProximityLockModule {
                     let mut st = self.state.write().await;
                     st.last_raw_rssi = Some(*rssi_dbm);
                     st.last_seen = Some(Utc::now());
+                    st.samples_received += 1;
                     let locked = st.session_locked;
                     let update = st.tracker.update(*rssi_dbm, locked);
                     let armed = st.enabled && st.auto_lock_enabled;
@@ -445,6 +467,11 @@ impl RoasdModule for BleProximityLockModule {
                 approved,
                 signature_b64,
             } => {
+                // Wire-level challenge request from Android manual unlock when no nonce is pending.
+                if challenge_nonce.trim().is_empty() && !*approved {
+                    let _ = self.issue_unlock_challenge(ctx).await;
+                    return Ok(None);
+                }
                 if !*approved {
                     warn!("S24 FE biometric unlock was declined by user");
                     self.state.write().await.pending_challenge = None;
@@ -536,10 +563,12 @@ impl RoasdModule for BleProximityLockModule {
             },
             metrics: json!({
                 "auto_lock_enabled": st.auto_lock_enabled,
+                "biometric_required": st.biometric_required,
                 "session_locked": st.session_locked,
                 "distance_zone": st.tracker.zone.as_str(),
                 "raw_rssi_dbm": st.last_raw_rssi,
                 "smoothed_rssi_dbm": st.tracker.smoothed_rssi,
+                "samples_received": st.samples_received,
                 "thresholds": st.tracker.thresholds,
                 "trusted_peers": st.peer_public_keys.len(),
                 "lock_count": st.lock_count,
@@ -562,14 +591,26 @@ impl RoasdModule for BleProximityLockModule {
                     .get("enabled")
                     .and_then(|v| v.as_bool())
                     .ok_or_else(|| ProtoError::Module("missing boolean 'enabled'".into()))?;
+                let bio = params
+                    .get("biometric_required")
+                    .and_then(|v| v.as_bool());
                 let mut st = self.state.write().await;
                 st.auto_lock_enabled = enabled;
+                if let Some(b) = bio {
+                    st.biometric_required = b;
+                }
                 if enabled {
-                    // Fresh grace window so enabling never instantly locks on a stale beacon.
-                    st.last_seen = Some(Utc::now());
+                    // Only refresh grace window if real RSSI samples were already observed;
+                    // never fabricate last_seen when samples_received == 0 (prevents blind lock).
+                    if st.samples_received > 0 {
+                        st.last_seen = Some(Utc::now());
+                    }
                     st.tracker.consecutive_away_samples = 0;
                 }
-                Ok(json!({ "auto_lock_enabled": enabled }))
+                Ok(json!({
+                    "auto_lock_enabled": st.auto_lock_enabled,
+                    "biometric_required": st.biometric_required,
+                }))
             }
             "set_thresholds" => {
                 let thresholds: ProximityThresholds = serde_json::from_value(params)?;

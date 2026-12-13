@@ -113,8 +113,8 @@ impl UinputVirtualDevice {
                     return None;
                 }
             }
-            // Register common keyboard keys (1..=127 covers Esc, digits, letters, arrows, PageUp/Down, modifiers)
-            for key_code in 1..=127 {
+            // Register common keyboard & media keys (1..=248 covers F1-F12, Super, Print, Mute, Vol, PlayPause)
+            for key_code in 1..=248 {
                 let _ = ioctl(fd, Self::UI_SET_KEYBIT, key_code as i32);
             }
             for rel in [Self::REL_X, Self::REL_Y, Self::REL_WHEEL, Self::REL_HWHEEL] {
@@ -249,6 +249,23 @@ impl UinputVirtualDevice {
                 "page_down" | "pagedown" => keys.push(109u16),
                 "plus" => keys.push(13u16),
                 "minus" => keys.push(12u16),
+                "f1" => keys.push(59u16),
+                "f2" => keys.push(60u16),
+                "f3" => keys.push(61u16),
+                "f4" => keys.push(62u16),
+                "f5" => keys.push(63u16),
+                "f6" => keys.push(64u16),
+                "f7" => keys.push(65u16),
+                "f8" => keys.push(66u16),
+                "f9" => keys.push(67u16),
+                "f10" => keys.push(68u16),
+                "f11" => keys.push(87u16),
+                "f12" => keys.push(88u16),
+                "print" | "printscreen" | "sysrq" => keys.push(99u16),
+                "mute" | "audio_mute" => keys.push(113u16),
+                "volumedown" | "volume_down" | "vol_down" => keys.push(114u16),
+                "volumeup" | "volume_up" | "vol_up" => keys.push(115u16),
+                "playpause" | "media_play_pause" | "play_pause" => keys.push(164u16),
                 s if s.len() == 1 => {
                     if let Some((kc, _)) = ascii_to_evdev(s.as_bytes()[0] as char) {
                         keys.push(kc);
@@ -256,6 +273,15 @@ impl UinputVirtualDevice {
                 }
                 _ => {}
             }
+        }
+        // Standalone modifier tap (e.g. "Super" for KDE/GNOME overview)
+        if keys.is_empty() && mods.len() == 1 {
+            let m = mods[0];
+            self.emit(Self::EV_KEY, m, 1)?;
+            self.sync()?;
+            self.emit(Self::EV_KEY, m, 0)?;
+            self.sync()?;
+            return Ok(());
         }
         for &m in &mods {
             self.emit(Self::EV_KEY, m, 1)?;
@@ -337,6 +363,31 @@ fn ascii_to_evdev(ch: char) -> Option<(u16, bool)> {
     Some(pair)
 }
 
+/// Copies text into the Wayland clipboard via a detached `wl-copy` process (NOT killed on drop)
+/// so the Wayland selection stays alive for subsequent `Ctrl+V` paste.
+#[cfg(target_os = "linux")]
+async fn copy_wayland_detached(text: &str) -> bool {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    let Ok(mut child) = tokio::process::Command::new("wl-copy")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(false)
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        if stdin.write_all(text.as_bytes()).await.is_err() {
+            return false;
+        }
+        let _ = stdin.shutdown().await;
+    }
+    true
+}
+
 /// Abstraction over Wayland input injection mechanisms (`ydotool`, `wtype`, RemoteDesktop portal).
 #[async_trait]
 pub trait WaylandInputBackend: Send + Sync {
@@ -356,9 +407,11 @@ pub struct CompositeWaylandBackend {
     uinput: Option<Mutex<UinputVirtualDevice>>,
     has_ydotool: bool,
     has_wtype: bool,
+    has_wl_copy: bool,
     has_gdbus: bool,
     screen_width: u32,
     screen_height: u32,
+    last_abs_norm: Mutex<Option<(f32, f32)>>,
 }
 
 impl Default for CompositeWaylandBackend {
@@ -376,9 +429,11 @@ impl CompositeWaylandBackend {
             uinput,
             has_ydotool: command_in_path("ydotool"),
             has_wtype: command_in_path("wtype"),
+            has_wl_copy: command_in_path("wl-copy"),
             has_gdbus: command_in_path("gdbus"),
             screen_width: 1920,
             screen_height: 1080,
+            last_abs_norm: Mutex::new(None),
         }
     }
 
@@ -494,8 +549,31 @@ impl WaylandInputBackend for CompositeWaylandBackend {
     }
 
     async fn move_pointer_abs(&self, x_norm: f32, y_norm: f32) -> ProtoResult<()> {
-        let x = (x_norm.clamp(0.0, 1.0) * self.screen_width as f32).round() as i32;
-        let y = (y_norm.clamp(0.0, 1.0) * self.screen_height as f32).round() as i32;
+        let clamped_x = x_norm.clamp(0.0, 1.0);
+        let clamped_y = y_norm.clamp(0.0, 1.0);
+        #[cfg(target_os = "linux")]
+        if let Some(ref dev) = self.uinput {
+            let (dx, dy) = {
+                let mut prev = self.last_abs_norm.lock().unwrap();
+                let delta = match *prev {
+                    Some((px, py)) => (
+                        ((clamped_x - px) * self.screen_width as f32).round() as i32,
+                        ((clamped_y - py) * self.screen_height as f32).round() as i32,
+                    ),
+                    None => (0, 0),
+                };
+                *prev = Some((clamped_x, clamped_y));
+                delta
+            };
+            if dx != 0 || dy != 0 {
+                if let Ok(mut guard) = dev.lock() {
+                    let _ = guard.move_rel(dx, dy);
+                }
+            }
+            return Ok(());
+        }
+        let x = (clamped_x * self.screen_width as f32).round() as i32;
+        let y = (clamped_y * self.screen_height as f32).round() as i32;
         if self.has_ydotool {
             let args = vec![
                 "mousemove".to_string(),
@@ -566,6 +644,16 @@ impl WaylandInputBackend for CompositeWaylandBackend {
         }
         #[cfg(target_os = "linux")]
         if let Some(ref dev) = self.uinput {
+            let all_evdev_ascii = text.chars().all(|c| ascii_to_evdev(c).is_some());
+            if !all_evdev_ascii && self.has_wl_copy {
+                if copy_wayland_detached(text).await {
+                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                    if let Ok(mut guard) = dev.lock() {
+                        let _ = guard.send_combo("ctrl+v");
+                    }
+                    return Ok(());
+                }
+            }
             if let Ok(mut guard) = dev.lock() {
                 let _ = guard.type_ascii(text);
                 return Ok(());
@@ -726,6 +814,14 @@ struct WaylandInputState {
     lifecycle: ModuleState,
     pointer_sensitivity: f32,
     scroll_sensitivity: f32,
+    natural_scroll: bool,
+    gyro_laser_active: bool,
+    rem_x: f64,
+    rem_y: f64,
+    scroll_rem_x: f64,
+    scroll_rem_y: f64,
+    gyro_rem_x: f64,
+    gyro_rem_y: f64,
     gyro: GyroSmoother,
     metrics: InputMetrics,
 }
@@ -755,6 +851,14 @@ impl WaylandInputModule {
                 lifecycle: ModuleState::Inactive,
                 pointer_sensitivity: 1.5,
                 scroll_sensitivity: 1.0,
+                natural_scroll: false,
+                gyro_laser_active: false,
+                rem_x: 0.0,
+                rem_y: 0.0,
+                scroll_rem_x: 0.0,
+                scroll_rem_y: 0.0,
+                gyro_rem_x: 0.0,
+                gyro_rem_y: 0.0,
                 gyro: GyroSmoother::default(),
                 metrics: InputMetrics::default(),
             })),
@@ -836,29 +940,48 @@ impl RoasdModule for WaylandInputModule {
                 fingers,
                 gesture,
             } => {
-                let (ptr_sens, scr_sens) = {
-                    let st = self.state.read().await;
-                    (st.pointer_sensitivity, st.scroll_sensitivity)
+                let (move_dx, move_dy, scr_x, scr_y) = {
+                    let mut st = self.state.write().await;
+                    let ptr_sens = st.pointer_sensitivity as f64;
+                    let scr_sens = st.scroll_sensitivity as f64;
+                    let natural = st.natural_scroll;
+
+                    let fx = (*dx as f64) * ptr_sens + st.rem_x;
+                    let fy = (*dy as f64) * ptr_sens + st.rem_y;
+                    let mdx = fx.trunc() as i32;
+                    let mdy = fy.trunc() as i32;
+                    st.rem_x = fx - mdx as f64;
+                    st.rem_y = fy - mdy as f64;
+
+                    let (sx, sy) = if gesture.as_deref() != Some("pinch") {
+                        let raw_sx = (*scroll_x as f64) * scr_sens;
+                        let raw_sy = (*scroll_y as f64) * scr_sens * if natural { -1.0 } else { 1.0 };
+                        st.scroll_rem_x += raw_sx;
+                        st.scroll_rem_y += raw_sy;
+                        const DETENT: f64 = 12.0;
+                        let step_x = (st.scroll_rem_x / DETENT).trunc() as i32;
+                        let step_y = (st.scroll_rem_y / DETENT).trunc() as i32;
+                        st.scroll_rem_x -= step_x as f64 * DETENT;
+                        st.scroll_rem_y -= step_y as f64 * DETENT;
+                        (step_x.clamp(-5, 5), step_y.clamp(-5, 5))
+                    } else {
+                        (0, 0)
+                    };
+
+                    st.metrics.pointer_events += 1;
+                    (mdx, mdy, sx, sy)
                 };
 
-                let move_dx = (dx * ptr_sens).round() as i32;
-                let move_dy = (dy * ptr_sens).round() as i32;
                 if move_dx != 0 || move_dy != 0 {
                     self.backend.move_pointer_rel(move_dx, move_dy).await?;
                 }
-
-                let scr_x = (scroll_x * scr_sens).round() as i32;
-                let scr_y = (scroll_y * scr_sens).round() as i32;
-                if (scr_x != 0 || scr_y != 0) && gesture.as_deref() != Some("pinch") {
+                if scr_x != 0 || scr_y != 0 {
                     self.backend.scroll(scr_x, scr_y).await?;
                 }
-
                 if let Some(ref g) = gesture {
                     self.dispatch_gesture(g, *fingers, *scroll_y).await?;
                     self.state.write().await.metrics.gesture_events += 1;
                 }
-
-                self.state.write().await.metrics.pointer_events += 1;
                 Ok(None)
             }
             Payload::InputGyroLaser {
@@ -867,20 +990,36 @@ impl RoasdModule for WaylandInputModule {
                 roll_deg,
                 laser_active,
             } => {
-                let point = {
+                let (point, rel_dx, rel_dy) = {
                     let mut st = self.state.write().await;
                     if !*laser_active && st.metrics.laser_active {
                         st.gyro.recenter();
+                        st.gyro_rem_x = 0.0;
+                        st.gyro_rem_y = 0.0;
                     }
                     let pt = st.gyro.update(*yaw_deg, *pitch_deg, *roll_deg, *laser_active);
                     st.metrics.gyro_events += 1;
                     st.metrics.laser_active = *laser_active;
+                    st.gyro_laser_active = *laser_active;
                     st.metrics.last_laser_point = Some(pt);
-                    pt
+
+                    let gx = (pt.dx_norm as f64) * 1920.0 + st.gyro_rem_x;
+                    let gy = (pt.dy_norm as f64) * 1080.0 + st.gyro_rem_y;
+                    let dx = gx.trunc() as i32;
+                    let dy = gy.trunc() as i32;
+                    st.gyro_rem_x = gx - dx as f64;
+                    st.gyro_rem_y = gy - dy as f64;
+                    (pt, dx, dy)
                 };
 
                 if *laser_active {
-                    self.backend.move_pointer_abs(point.x_norm, point.y_norm).await?;
+                    if self.backend.kind() == WaylandBackendKind::Uinput {
+                        if rel_dx != 0 || rel_dy != 0 {
+                            self.backend.move_pointer_rel(rel_dx, rel_dy).await?;
+                        }
+                    } else {
+                        self.backend.move_pointer_abs(point.x_norm, point.y_norm).await?;
+                    }
                 }
                 Ok(None)
             }
@@ -930,6 +1069,8 @@ impl RoasdModule for WaylandInputModule {
                 "backend": backend_kind,
                 "pointer_sensitivity": st.pointer_sensitivity,
                 "scroll_sensitivity": st.scroll_sensitivity,
+                "natural_scroll": st.natural_scroll,
+                "gyro_laser_active": st.gyro_laser_active,
                 "gyro_alpha": st.gyro.alpha,
                 "gyro_deadzone_deg": st.gyro.deadzone_deg,
                 "metrics": st.metrics,
@@ -958,10 +1099,19 @@ impl RoasdModule for WaylandInputModule {
                 if let Some(d) = params.get("gyro_deadzone_deg").and_then(|v| v.as_f64()) {
                     st.gyro.deadzone_deg = (d as f32).clamp(0.0, 10.0);
                 }
+                if let Some(ns) = params.get("natural_scroll").and_then(|v| v.as_bool()) {
+                    st.natural_scroll = ns;
+                }
+                if let Some(gl) = params.get("gyro_laser_active").and_then(|v| v.as_bool()) {
+                    st.gyro_laser_active = gl;
+                    st.metrics.laser_active = gl;
+                }
                 Ok(serde_json::json!({
                     "ok": true,
                     "pointer_sensitivity": st.pointer_sensitivity,
                     "scroll_sensitivity": st.scroll_sensitivity,
+                    "natural_scroll": st.natural_scroll,
+                    "gyro_laser_active": st.gyro_laser_active,
                     "gyro_alpha": st.gyro.alpha,
                     "gyro_deadzone_deg": st.gyro.deadzone_deg,
                 }))

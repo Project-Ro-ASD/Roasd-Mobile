@@ -108,7 +108,20 @@ class VirtualWebcamService(
     }
 
     @SuppressLint("MissingPermission")
-    fun startStreaming(config: WebcamConfig = _state.value.config) {
+    fun startStreaming(
+        config: WebcamConfig = _state.value.config,
+        notifyDaemon: Boolean = true,
+    ) {
+        val targetHost = bridge.peerHostAddress.value.trim()
+        if (targetHost.isBlank()) {
+            _state.value = _state.value.copy(
+                isStreaming = false,
+                lastError = "Bilgisayar bağlantısı bulunamadı. Önce bilgisayara bağlanın.",
+                statusMessage = "Bağlantı yok",
+            )
+            return
+        }
+
         if (!hasCameraPermission()) {
             _state.value = _state.value.copy(
                 isStreaming = false,
@@ -178,9 +191,10 @@ class VirtualWebcamService(
             return
         }
 
-        sendControlPayload(action = "start", config = safeConfig)
+        if (notifyDaemon) {
+            sendControlPayload(action = "start", config = safeConfig)
+        }
 
-        val targetHost = bridge.peerHostAddress.value.ifBlank { "127.0.0.1" }
         val targetAddr = runCatching { InetAddress.getByName(targetHost) }.getOrNull()
 
         reader.setOnImageAvailableListener({ r ->
@@ -261,20 +275,24 @@ class VirtualWebcamService(
         }
     }
 
-    fun switchLens(lens: WebcamLens) {
+    fun switchLens(lens: WebcamLens, notifyDaemon: Boolean = true) {
         val updated = _state.value.config.copy(lens = lens)
         _state.value = _state.value.copy(config = updated)
-        sendControlPayload(action = "switch_lens", config = updated)
+        if (notifyDaemon) {
+            sendControlPayload(action = "switch_lens", config = updated)
+        }
         if (running.get()) {
             stopStreaming(notifyDaemon = false)
-            startStreaming(updated)
+            startStreaming(updated, notifyDaemon = false)
         }
     }
 
-    fun toggleTorch(enabled: Boolean) {
+    fun toggleTorch(enabled: Boolean, notifyDaemon: Boolean = true) {
         val updated = _state.value.config.copy(torchEnabled = enabled)
         _state.value = _state.value.copy(config = updated)
-        sendControlPayload(action = "torch", config = updated)
+        if (notifyDaemon) {
+            sendControlPayload(action = "torch", config = updated)
+        }
 
         val cm = cameraManager ?: return
         val activeId = _state.value.activeCameraId ?: resolveCameraId(updated.lens) ?: return
@@ -324,11 +342,18 @@ class VirtualWebcamService(
 
             when (action) {
                 "start" -> startStreaming(
-                    _state.value.config.copy(lens = parsedLens, width = width, height = height, fps = fps, udpPort = port),
+                    config = _state.value.config.copy(
+                        lens = parsedLens,
+                        width = width,
+                        height = height,
+                        fps = fps,
+                        udpPort = port,
+                    ),
+                    notifyDaemon = false,
                 )
                 "stop" -> stopStreaming(notifyDaemon = false)
-                "switch_lens" -> switchLens(parsedLens)
-                "torch" -> toggleTorch(!_state.value.config.torchEnabled)
+                "switch_lens" -> switchLens(parsedLens, notifyDaemon = false)
+                "torch" -> toggleTorch(!_state.value.config.torchEnabled, notifyDaemon = false)
             }
         }
     }

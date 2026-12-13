@@ -124,7 +124,10 @@ class AudioBridgeEngine(
     }
 
     @SuppressLint("MissingPermission")
-    fun start(config: AudioBridgeConfig = _state.value.config) {
+    fun start(
+        config: AudioBridgeConfig = _state.value.config,
+        notifyDaemon: Boolean = true,
+    ) {
         val needTx = config.direction == AudioDirection.PHONE_TO_PC_MIC ||
             config.direction == AudioDirection.DUPLEX
         val needRx = config.direction == AudioDirection.PC_TO_PHONE_SPEAKER ||
@@ -175,7 +178,9 @@ class AudioBridgeEngine(
         }
         udpSocket = socket
 
-        sendControlPayload(action = "start", config = safeConfig)
+        if (notifyDaemon) {
+            sendControlPayload(action = "start", config = safeConfig)
+        }
 
         _state.value = _state.value.copy(
             isActive = true,
@@ -205,7 +210,7 @@ class AudioBridgeEngine(
             val port = data.optInt("udp_port", _state.value.config.udpPort).coerceIn(1024, 65535)
 
             when (action) {
-                "start" -> start(AudioBridgeConfig(direction, sampleRate, channels, port))
+                "start" -> start(AudioBridgeConfig(direction, sampleRate, channels, port), notifyDaemon = false)
                 "stop" -> stop(notifyDaemon = false)
             }
         }
@@ -392,9 +397,35 @@ class AudioBridgeEngine(
         val packet = DatagramPacket(rxBuf, rxBuf.size)
         var recvCount = 0L
 
+        val punchHeader = ByteBuffer.allocate(12).order(ByteOrder.BIG_ENDIAN).apply {
+            put('R'.code.toByte())
+            put('A'.code.toByte())
+            put('U'.code.toByte())
+            put('1'.code.toByte())
+            putInt(0)
+            putShort(config.sampleRate.toShort())
+            put(config.channels.toByte())
+            put(0.toByte())
+        }.array()
+        var lastPunchMs = 0L
+
+        fun maybeSendPunch() {
+            val now = System.currentTimeMillis()
+            if (now - lastPunchMs < 2_000L) return
+            val host = bridge.peerHostAddress.value.trim()
+            if (host.isBlank()) return
+            val targetAddr = runCatching { InetAddress.getByName(host) }.getOrNull() ?: return
+            lastPunchMs = now
+            runCatching {
+                socket.send(DatagramPacket(punchHeader, punchHeader.size, targetAddr, config.udpPort))
+            }
+        }
+
         try {
             track.play()
+            maybeSendPunch()
             while (active.get() && scope.isActive && !socket.isClosed) {
+                maybeSendPunch()
                 try {
                     socket.receive(packet)
                     val len = packet.length

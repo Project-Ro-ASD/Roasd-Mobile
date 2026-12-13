@@ -13,7 +13,9 @@ use std::time::Instant;
 
 use anyhow::Result;
 use roasd_media::create_media_modules;
-use roasd_proto::{ports, DaemonEvent, DeviceInfo, Envelope, ModuleContext, ModuleId, RoasdModule};
+use roasd_proto::{
+    ports, DaemonEvent, DeviceInfo, Envelope, ModuleContext, ModuleId, Payload, RoasdModule,
+};
 use roasd_smart::all_smart_modules;
 use roasd_transfer::{
     DropZoneSyncModule, LiveFilesystemModule, ResumableTransferModule, SmartClipboardModule,
@@ -41,15 +43,40 @@ impl DaemonState {
     }
 
     pub async fn dispatch_envelope_only(&self, envelope: Envelope) -> Option<Envelope> {
+        let mut primary_reply = None;
         if let Some(module) = self.get_module(envelope.module) {
             match module.handle_envelope(&envelope, &self.ctx).await {
-                Ok(reply) => return reply,
+                Ok(reply) => primary_reply = reply,
                 Err(err) => {
                     warn!(module = ?envelope.module, error = %err, "module envelope handler failed");
                 }
             }
         }
-        None
+
+        // Mirror incoming NotificationEvent envelopes to M13 OTP capture so fallback
+        // 2FA code extraction always runs even when routed to M12 notifications.
+        if matches!(envelope.payload, Payload::NotificationEvent { .. })
+            && envelope.module != ModuleId::M13OtpCapture
+        {
+            if let Some(otp_module) = self.get_module(ModuleId::M13OtpCapture) {
+                let cloned = envelope.clone();
+                match otp_module.handle_envelope(&cloned, &self.ctx).await {
+                    Ok(Some(otp_reply)) => {
+                        if primary_reply.is_none() {
+                            primary_reply = Some(otp_reply);
+                        } else {
+                            let _ = self.ctx.outbound_tx.send(otp_reply);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        warn!(error = %err, "M13 fallback OTP handler failed on NotificationEvent");
+                    }
+                }
+            }
+        }
+
+        primary_reply
     }
 }
 

@@ -24,6 +24,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -79,6 +80,13 @@ class ScreenMirrorController(
 
     private val _state = MutableStateFlow(ScreenMirrorState())
     val state: StateFlow<ScreenMirrorState> = _state.asStateFlow()
+
+    private val _desktopStartRequested = MutableStateFlow(false)
+    val desktopStartRequested: StateFlow<Boolean> = _desktopStartRequested.asStateFlow()
+
+    fun dismissDesktopStartRequest() {
+        _desktopStartRequested.value = false
+    }
 
     @Volatile
     private var mediaProjection: MediaProjection? = null
@@ -137,6 +145,7 @@ class ScreenMirrorController(
             return
         }
         if (streaming.getAndSet(true)) return
+        _desktopStartRequested.value = false
 
         _state.value = _state.value.copy(
             isStreaming = false,
@@ -279,7 +288,35 @@ class ScreenMirrorController(
     fun handleIncomingControl(data: JSONObject) {
         runCatching {
             when (data.optString("action")) {
-                "stop" -> stopMirroring()
+                "start" -> {
+                    val w = data.optInt("width", _state.value.config.width).coerceIn(480, 2340)
+                    val h = data.optInt("height", _state.value.config.height).coerceIn(480, 2340)
+                    val fps = data.optInt("fps", _state.value.config.fps).coerceIn(15, 120)
+                    val bitrate = data.optInt("bitrate_kbps", _state.value.config.bitrateKbps).coerceIn(1000, 24000)
+                    val port = data.optInt("stream_port", _state.value.config.streamPort).coerceIn(1024, 65535)
+                    val pkg = data.optString("package_name", "").takeIf { it.isNotBlank() && it != "null" }
+                    _state.value = _state.value.copy(
+                        config = _state.value.config.copy(
+                            width = w,
+                            height = h,
+                            fps = fps,
+                            bitrateKbps = bitrate,
+                            streamPort = port,
+                            packageName = pkg,
+                        ),
+                    )
+                    if (!streaming.get()) {
+                        _desktopStartRequested.value = true
+                    }
+                }
+                "stop" -> {
+                    _desktopStartRequested.value = false
+                    stopMirroringInternal(
+                        notifyDaemon = false,
+                        finalStatus = "Durduruldu",
+                        errorMessage = null,
+                    )
+                }
                 "launch_app" -> {
                     val pkg = data.optString("package_name")
                     if (pkg.isNotBlank()) launchSingleApp(pkg)
@@ -348,7 +385,7 @@ class ScreenMirrorController(
         )
     }
 
-    private fun runEncodeAndStreamLoop(projection: MediaProjection, config: ScreenMirrorConfig) {
+    private suspend fun runEncodeAndStreamLoop(projection: MediaProjection, config: ScreenMirrorConfig) {
         var failureMessage: String? = null
         var finalStatus = "Durduruldu"
         try {
@@ -392,10 +429,7 @@ class ScreenMirrorController(
             virtualDisplay = display
 
             val host = bridge.peerHostAddress.value.ifBlank { "127.0.0.1" }
-            val tcpSocket = Socket().apply {
-                tcpNoDelay = true
-                connect(InetSocketAddress(host, config.streamPort), 4000)
-            }
+            val tcpSocket = connectTcpWithRetry(host, config.streamPort)
             socket = tcpSocket
             val out = DataOutputStream(BufferedOutputStream(tcpSocket.getOutputStream(), 65536))
 
@@ -455,6 +489,33 @@ class ScreenMirrorController(
                 errorMessage = failureMessage,
             )
         }
+    }
+
+    private suspend fun connectTcpWithRetry(
+        host: String,
+        port: Int,
+        maxRetries: Int = 5,
+        retryDelayMs: Long = 250L,
+    ): Socket {
+        var lastError: Throwable? = null
+        for (attempt in 0..maxRetries) {
+            if (!streaming.get() || !scope.isActive) {
+                throw IllegalStateException("Ekran yansıtma iptal edildi.")
+            }
+            val candidate = Socket()
+            try {
+                candidate.tcpNoDelay = true
+                candidate.connect(InetSocketAddress(host, port), 4000)
+                return candidate
+            } catch (t: Throwable) {
+                runCatching { candidate.close() }
+                lastError = t
+                if (attempt < maxRetries && streaming.get() && scope.isActive) {
+                    delay(retryDelayMs)
+                }
+            }
+        }
+        throw lastError ?: IllegalStateException("Bilgisayara bağlanılamadı.")
     }
 
     private fun sendControlPayload(action: String, config: ScreenMirrorConfig) {

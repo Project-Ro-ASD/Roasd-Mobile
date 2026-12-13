@@ -47,25 +47,30 @@ fun WebcamScreen(
     val context = LocalContext.current
     val webcamService = remember(context, bridge) { VirtualWebcamService(context, bridge) }
     val state by webcamService.state.collectAsState()
-    val incoming by bridge.incomingEvents.collectAsState()
+    val peerHost by bridge.peerHostAddress.collectAsState()
     var localError by remember { mutableStateOf<String?>(null) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
         if (granted) {
-            localError = null
-            runCatching { webcamService.startStreaming() }
-                .onFailure { localError = "Kamera başlatılamadı." }
+            if (peerHost.isBlank()) {
+                localError = "Bilgisayar bağlantısı bulunamadı. Önce bilgisayara bağlanın."
+            } else {
+                localError = null
+                runCatching { webcamService.startStreaming() }
+                    .onFailure { localError = "Kamera başlatılamadı." }
+            }
         } else {
             localError = "Kamera izni gerekli."
         }
     }
 
-    LaunchedEffect(incoming) {
-        val env = incoming ?: return@LaunchedEffect
-        if (env.moduleId == FeatureModuleIds.M07_VIRTUAL_WEBCAM && env.type == "webcam_control") {
-            runCatching { webcamService.handleIncomingControl(env.dataAsJsonObject()) }
+    LaunchedEffect(bridge) {
+        bridge.incomingEvents.collect { env ->
+            if (env.moduleId == FeatureModuleIds.M07_VIRTUAL_WEBCAM && env.type == "webcam_control") {
+                runCatching { webcamService.handleIncomingControl(env.dataAsJsonObject()) }
+            }
         }
     }
 
@@ -107,7 +112,10 @@ fun WebcamScreen(
                 onClick = {
                     if (state.isStreaming) {
                         runCatching { webcamService.stopStreaming() }
+                    } else if (peerHost.isBlank()) {
+                        localError = "Bilgisayar bağlantısı bulunamadı. Önce bilgisayara bağlanın."
                     } else {
+                        localError = null
                         runCatching { permissionLauncher.launch(Manifest.permission.CAMERA) }
                             .onFailure { localError = "Kamera izni istenemedi." }
                     }
@@ -157,7 +165,19 @@ fun WebcamScreen(
                 selected = selectedResolution,
                 labelOf = { it.label },
                 onSelect = { res ->
-                    webcamService.updateConfig { it.copy(width = res.width, height = res.height) }
+                    val updated = state.config.copy(width = res.width, height = res.height)
+                    webcamService.updateConfig { updated }
+                    if (state.isStreaming) {
+                        if (peerHost.isBlank()) {
+                            localError = "Bilgisayar bağlantısı bulunamadı. Önce bilgisayara bağlanın."
+                        } else {
+                            localError = null
+                            runCatching {
+                                webcamService.stopStreaming(notifyDaemon = false)
+                                webcamService.startStreaming(updated)
+                            }.onFailure { localError = "Çözünürlük değiştirilemedi." }
+                        }
+                    }
                 },
             )
         }

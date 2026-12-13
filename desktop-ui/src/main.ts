@@ -136,6 +136,60 @@ async function hydrateQrCodes(state: AppState): Promise<void> {
   }
 }
 
+let webcamPollTimer: number | null = null;
+let webcamFrameInFlight = false;
+
+function stopWebcamPreviewPolling(): void {
+  if (webcamPollTimer !== null) {
+    window.clearInterval(webcamPollTimer);
+    webcamPollTimer = null;
+  }
+  webcamFrameInFlight = false;
+}
+
+function syncWebcamPreview(state: AppState): void {
+  const shouldPoll = state.activeSection === 'media' && state.webcam.active;
+  if (!shouldPoll) {
+    stopWebcamPreviewPolling();
+    return;
+  }
+  if (webcamPollTimer !== null) return;
+
+  const fetchFrame = () => {
+    const imgEl = document.getElementById('webcam-live-img') as HTMLImageElement | null;
+    if (!imgEl || !store.getState().webcam.active || store.getState().activeSection !== 'media') {
+      stopWebcamPreviewPolling();
+      return;
+    }
+    if (webcamFrameInFlight) return;
+    webcamFrameInFlight = true;
+
+    const loader = new Image();
+    const url = `${store.getHttpBase()}/api/v1/webcam/frame.jpg?t=${Date.now()}`;
+    loader.onload = () => {
+      webcamFrameInFlight = false;
+      const target = document.getElementById('webcam-live-img') as HTMLImageElement | null;
+      const ph = document.getElementById('webcam-preview-placeholder');
+      if (target && loader.naturalWidth > 0) {
+        target.src = url;
+        target.hidden = false;
+        if (ph) ph.hidden = true;
+      }
+    };
+    loader.onerror = () => {
+      webcamFrameInFlight = false;
+      const target = document.getElementById('webcam-live-img') as HTMLImageElement | null;
+      const ph = document.getElementById('webcam-preview-placeholder');
+      if (target) target.hidden = true;
+      if (ph) ph.hidden = false;
+    };
+    loader.src = url;
+  };
+
+  fetchFrame();
+  webcamPollTimer = window.setInterval(fetchFrame, 150);
+}
+
 function patchLiveTick(state: AppState): void {
   const cpuPct = Math.min(100, Math.round(state.systemStats.cpu_percent));
   const ramPct =
@@ -160,6 +214,19 @@ function patchLiveTick(state: AppState): void {
     }
   }
 
+  if (state.qrModalOpen) {
+    const qrCountdown = document.querySelector<HTMLElement>('[data-live="qr-countdown"]');
+    if (qrCountdown) {
+      const remainingSec = Math.max(
+        0,
+        Math.floor((new Date(state.pairingQr.expires_at).getTime() - Date.now()) / 1000),
+      );
+      const min = Math.floor(remainingSec / 60);
+      const sec = remainingSec % 60;
+      qrCountdown.textContent = `Geçerlilik: ${min}:${String(sec).padStart(2, '0')}`;
+    }
+  }
+
   if (state.activeSection === 'smart') {
     const existingOtpCards = document.querySelectorAll<HTMLElement>('[data-live-otp]');
     if (existingOtpCards.length !== state.otpFeed.length) {
@@ -180,6 +247,7 @@ function patchLiveTick(state: AppState): void {
 function renderFull(state: AppState): void {
   root!.innerHTML = renderAppShell(state);
   void hydrateQrCodes(state);
+  syncWebcamPreview(state);
 }
 
 store.subscribe((state, reason) => {
@@ -251,9 +319,28 @@ root.addEventListener('click', (evt) => {
       break;
 
     // Dosya ve Pano
+    case 'transfer-open-dir':
+      void store.openDownloadDir();
+      break;
+    case 'transfer-open-file': {
+      const id = target.getAttribute('data-id');
+      const path = target.getAttribute('data-path') || undefined;
+      if (id) void store.openTransferFile(id, path);
+      break;
+    }
     case 'transfer-cancel': {
       const id = target.getAttribute('data-id');
       if (id) void store.cancelTransfer(id);
+      break;
+    }
+    case 'zone-open': {
+      const zoneName = target.getAttribute('data-zone');
+      if (zoneName) void store.openDropZone(zoneName);
+      break;
+    }
+    case 'zone-remove': {
+      const zoneName = target.getAttribute('data-zone');
+      if (zoneName) void store.removeDropZone(zoneName);
       break;
     }
     case 'open-files':
@@ -281,6 +368,9 @@ root.addEventListener('click', (evt) => {
       void store.updateAudioBridge({ direction: dir });
       break;
     }
+    case 'mixer-refresh':
+      void store.refreshMixerStreams();
+      break;
     case 'mixer-mute': {
       const sid = Number(target.getAttribute('data-stream-id'));
       const stream = store.getState().mixerStreams.find((s) => s.stream_id === sid);
@@ -292,9 +382,17 @@ root.addEventListener('click', (evt) => {
     case 'mixer-duck':
       void store.duckAllAudio();
       break;
+    case 'mixer-unduck':
+      void store.unduckAudio();
+      break;
     case 'macro-trigger': {
       const id = target.getAttribute('data-id');
       if (id) void store.triggerMacro(id);
+      break;
+    }
+    case 'macro-delete': {
+      const id = target.getAttribute('data-id');
+      if (id) void store.deleteMacro(id);
       break;
     }
 
@@ -304,6 +402,12 @@ root.addEventListener('click', (evt) => {
       if (id) void store.dismissNotification(id);
       break;
     }
+    case 'otp-wipe':
+      void store.wipeOtpClipboard();
+      break;
+    case 'ble-lock-now':
+      void store.lockPcNow();
+      break;
     case 'tunnel-quick': {
       const port = Number(target.getAttribute('data-port'));
       void store.openTunnel(port, `Yerel Site :${port}`);
@@ -367,8 +471,8 @@ root.addEventListener('change', (evt) => {
       void store.updateChargeGuard((el as HTMLInputElement).checked);
       break;
     case 'zone-toggle': {
-      const id = el.getAttribute('data-id');
-      if (id) void store.toggleDropZoneWatch(id);
+      const zoneName = el.getAttribute('data-zone') ?? el.getAttribute('data-id');
+      if (zoneName) void store.toggleDropZoneWatch(zoneName);
       break;
     }
     case 'clipboard-privacy':
@@ -434,8 +538,7 @@ root.addEventListener('submit', (evt) => {
   switch (formId) {
     case 'transfer-send': {
       const path = String(fd.get('relativePath') ?? '');
-      const dir = String(fd.get('direction') ?? 'pc_to_phone') as 'phone_to_pc' | 'pc_to_phone';
-      void store.queueNewTransfer(path, dir);
+      void store.queueNewTransfer(path);
       form.reset();
       break;
     }
@@ -472,8 +575,8 @@ root.addEventListener('submit', (evt) => {
     case 'rule-add':
       void store.addAutomationRule(
         String(fd.get('name') ?? ''),
-        String(fd.get('trigger') ?? 'phone_incoming_call'),
-        String(fd.get('action') ?? 'pipewire_duck_and_pause'),
+        String(fd.get('trigger') ?? 'incoming_call'),
+        String(fd.get('action') ?? 'duck_audio_and_pause_media'),
       );
       form.reset();
       break;

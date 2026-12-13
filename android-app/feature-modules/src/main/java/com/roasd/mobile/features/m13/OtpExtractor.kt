@@ -171,6 +171,22 @@ object OtpExtractor {
         _recentOtps.value = updated
     }
 
+    fun recordOtp(
+        code: String,
+        issuer: String,
+        sourcePackage: String,
+        ttlSeconds: Int = DEFAULT_TTL_SECONDS,
+    ): DetectedOtp {
+        val otp = DetectedOtp(
+            code = code,
+            issuer = issuer,
+            sourcePackage = sourcePackage,
+            ttlSeconds = ttlSeconds.coerceIn(10, 300),
+        )
+        recordOtp(otp)
+        return otp
+    }
+
     fun clearHistory() {
         _recentOtps.value = emptyList()
     }

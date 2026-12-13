@@ -18,7 +18,9 @@ pub mod m10_wayland_input;
 pub mod m11_macro_deck;
 
 pub use m06_screen_mirror::{ScreenMirrorConfig, ScreenMirrorModule};
-pub use m07_webcam::{V4l2Diagnostics, VirtualWebcamModule, WebcamConfig, WebcamLens};
+pub use m07_webcam::{
+    latest_webcam_jpeg, V4l2Diagnostics, VirtualWebcamModule, WebcamConfig, WebcamLens,
+};
 pub use m08_audio_bridge::{AudioBridgeConfig, AudioBridgeModule, AudioDirection};
 pub use m09_pipewire_mixer::{
     parse_pactl_sink_inputs, parse_wpctl_streams, PipeWireMixerModule,
@@ -40,7 +42,39 @@ use std::time::Duration;
 use roasd_proto::RoasdModule;
 use tokio::process::Command;
 
-/// Runs a CLI command with a strict timeout, null stdin, and `kill_on_drop(true)`.
+/// Builds a `tokio::process::Command` with a forced C locale (`LC_ALL=C`, `LANG=C`) so that
+/// localized Fedora sessions (e.g. `tr_TR.UTF-8`) never break `pactl` / `wpctl` output parsing.
+pub(crate) fn c_locale_command(bin: &str) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.env("LC_ALL", "C").env("LANG", "C").env("LANGUAGE", "C");
+    cmd
+}
+
+/// Spawns a fully detached helper process (null stdio, NOT killed on drop).
+pub(crate) fn spawn_detached<I, S>(bin: &str, args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(false)
+        .spawn()
+        .is_ok()
+}
+
+/// Non-blocking `notify-send -a Roasd-Mobile` desktop notification (detached).
+pub(crate) fn notify_desktop(title: &str, body: &str) {
+    let _ = spawn_detached(
+        "notify-send",
+        ["-a", "Roasd-Mobile", "-t", "2500", title, body],
+    );
+}
+
+/// Runs a CLI command with a strict timeout, null stdin, C locale, and `kill_on_drop(true)`.
 pub(crate) async fn run_cmd_output_timeout<I, S>(
     bin: &str,
     args: I,
@@ -50,7 +84,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
 {
-    let mut cmd = Command::new(bin);
+    let mut cmd = c_locale_command(bin);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -68,7 +102,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
 {
-    let mut cmd = Command::new(bin);
+    let mut cmd = c_locale_command(bin);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

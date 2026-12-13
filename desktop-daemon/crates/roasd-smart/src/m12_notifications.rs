@@ -6,7 +6,7 @@
 //! - Supports per-app mute filtering and desktop forwarding via `notify-send`.
 
 use std::collections::{HashSet, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -180,7 +180,31 @@ async fn read_gnome_dnd() -> Option<bool> {
 }
 
 async fn read_kde_dnd() -> Option<bool> {
-    for bin in ["qdbus-qt6", "qdbus", "qdbus-qt5"] {
+    if let Some(output) = run_output_timeout(
+        "busctl",
+        [
+            "--user",
+            "get-property",
+            "org.freedesktop.Notifications",
+            "/org/freedesktop/Notifications",
+            "org.freedesktop.Notifications",
+            "Inhibited",
+        ],
+        2000,
+    )
+    .await
+    {
+        if output.status.success() {
+            let s = String::from_utf8_lossy(&output.stdout).trim().to_lowercase();
+            if s.ends_with("true") {
+                return Some(true);
+            } else if s.ends_with("false") {
+                return Some(false);
+            }
+        }
+    }
+
+    for bin in ["qdbus6", "qdbus-qt6", "qdbus", "qdbus-qt5"] {
         if let Some(output) = run_output_timeout(
             bin,
             [
@@ -253,47 +277,121 @@ async fn apply_host_dnd(enabled: bool) {
     }
 }
 
+static KDE_INHIBIT_COOKIE: OnceLock<StdMutex<Option<u32>>> = OnceLock::new();
+
+fn kde_cookie_slot() -> &'static StdMutex<Option<u32>> {
+    KDE_INHIBIT_COOKIE.get_or_init(|| StdMutex::new(None))
+}
+
+fn parse_inhibit_cookie(stdout: &str) -> Option<u32> {
+    // busctl prints `u 42`, qdbus prints `42`
+    stdout
+        .split_whitespace()
+        .rev()
+        .find_map(|tok| tok.parse::<u32>().ok())
+}
+
 async fn apply_kde_dnd(enabled: bool) {
-    let val = if enabled { "true" } else { "false" };
-    for bin in ["qdbus-qt6", "qdbus", "qdbus-qt5"] {
-        if run_status_timeout(
-            bin,
+    if enabled {
+        if let Ok(guard) = kde_cookie_slot().lock() {
+            if guard.is_some() {
+                return;
+            }
+        }
+        if let Some(output) = run_output_timeout(
+            "busctl",
             [
+                "--user",
+                "call",
                 "org.freedesktop.Notifications",
                 "/org/freedesktop/Notifications",
-                "org.freedesktop.DBus.Properties.Set",
                 "org.freedesktop.Notifications",
-                "Inhibited",
-                val,
+                "Inhibit",
+                "ss",
+                "Roasd-Mobile",
+                "Rahatsız Etmeyin",
             ],
             2500,
         )
         .await
         {
-            info!(dnd = enabled, tool = bin, "Applied KDE DND via qdbus");
+            if output.status.success() {
+                let cookie = parse_inhibit_cookie(&String::from_utf8_lossy(&output.stdout));
+                if let Ok(mut guard) = kde_cookie_slot().lock() {
+                    *guard = cookie;
+                }
+                info!(?cookie, "Enabled KDE DND via org.freedesktop.Notifications.Inhibit (busctl)");
+                return;
+            }
+        }
+        for bin in ["qdbus6", "qdbus-qt6", "qdbus", "qdbus-qt5"] {
+            if let Some(output) = run_output_timeout(
+                bin,
+                [
+                    "org.freedesktop.Notifications",
+                    "/org/freedesktop/Notifications",
+                    "org.freedesktop.Notifications.Inhibit",
+                    "Roasd-Mobile",
+                    "Rahatsız Etmeyin",
+                    "",
+                ],
+                2500,
+            )
+            .await
+            {
+                if output.status.success() {
+                    let cookie = parse_inhibit_cookie(&String::from_utf8_lossy(&output.stdout));
+                    if let Ok(mut guard) = kde_cookie_slot().lock() {
+                        *guard = cookie;
+                    }
+                    info!(?cookie, tool = bin, "Enabled KDE DND via Inhibit");
+                    return;
+                }
+            }
+        }
+        debug!("busctl/qdbus unavailable or failed to inhibit KDE notifications");
+    } else {
+        let cookie = kde_cookie_slot().lock().ok().and_then(|mut g| g.take());
+        let Some(cookie) = cookie else {
+            return;
+        };
+        let cookie_str = cookie.to_string();
+        if run_status_timeout(
+            "busctl",
+            [
+                "--user",
+                "call",
+                "org.freedesktop.Notifications",
+                "/org/freedesktop/Notifications",
+                "org.freedesktop.Notifications",
+                "UnInhibit",
+                "u",
+                cookie_str.as_str(),
+            ],
+            2500,
+        )
+        .await
+        {
+            info!(cookie, "Disabled KDE DND via UnInhibit (busctl)");
             return;
         }
-    }
-
-    // Fallback to dbus-send if qdbus is unavailable
-    let variant_arg = format!("variant:boolean:{val}");
-    if !run_status_timeout(
-        "dbus-send",
-        [
-            "--session",
-            "--type=method_call",
-            "--dest=org.freedesktop.Notifications",
-            "/org/freedesktop/Notifications",
-            "org.freedesktop.DBus.Properties.Set",
-            "string:org.freedesktop.Notifications",
-            "string:Inhibited",
-            variant_arg.as_str(),
-        ],
-        2500,
-    )
-    .await
-    {
-        debug!("dbus-send unavailable or failed to apply KDE DND");
+        for bin in ["qdbus6", "qdbus-qt6", "qdbus", "qdbus-qt5"] {
+            if run_status_timeout(
+                bin,
+                [
+                    "org.freedesktop.Notifications",
+                    "/org/freedesktop/Notifications",
+                    "org.freedesktop.Notifications.UnInhibit",
+                    cookie_str.as_str(),
+                ],
+                2500,
+            )
+            .await
+            {
+                info!(cookie, tool = bin, "Disabled KDE DND via UnInhibit");
+                return;
+            }
+        }
     }
 }
 

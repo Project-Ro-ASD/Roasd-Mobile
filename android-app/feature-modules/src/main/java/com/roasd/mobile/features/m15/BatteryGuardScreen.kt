@@ -40,12 +40,12 @@ fun BatteryGuardScreen(
     val context = LocalContext.current
     val monitor = remember(context, bridge) { BatteryThermalMonitor(context, bridge) }
     val state by monitor.state.collectAsState()
-    val incoming by bridge.incomingEvents.collectAsState()
 
-    LaunchedEffect(incoming) {
-        val env = incoming ?: return@LaunchedEffect
-        if (env.moduleId == FeatureModuleIds.M15_BATTERY_THERMAL && env.type == "battery_telemetry") {
-            runCatching { monitor.handleIncomingTelemetry(env.dataAsJsonObject()) }
+    LaunchedEffect(bridge) {
+        bridge.incomingEvents.collect { env ->
+            if (env.moduleId == FeatureModuleIds.M15_BATTERY_THERMAL && env.type == "battery_telemetry") {
+                runCatching { monitor.handleIncomingTelemetry(env.dataAsJsonObject()) }
+            }
         }
     }
 

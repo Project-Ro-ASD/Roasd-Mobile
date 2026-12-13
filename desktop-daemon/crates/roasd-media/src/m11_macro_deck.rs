@@ -27,8 +27,8 @@ use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 use crate::m06_screen_mirror::command_in_path;
-use crate::m10_wayland_input::CompositeWaylandBackend;
-use crate::run_cmd_status_timeout;
+use crate::m10_wayland_input::{CompositeWaylandBackend, WaylandInputBackend};
+use crate::{notify_desktop, run_cmd_output_timeout, run_cmd_status_timeout, spawn_detached};
 
 /// Default polling/broadcast interval for live system stats when active.
 pub const STATS_INTERVAL_SECS: u64 = 2;
@@ -51,6 +51,8 @@ pub struct SystemStatsSnapshot {
     pub disk_used_gb: f32,
     pub disk_total_gb: f32,
     pub cpu_temp_c: Option<f32>,
+    #[serde(default)]
+    pub gpu_temp_c: Option<f32>,
     pub uptime_secs: u64,
     pub sampled_at: Option<DateTime<Utc>>,
 }
@@ -172,7 +174,9 @@ pub fn parse_safe_macro_command(command: &str) -> Result<MacroAction, String> {
     if let Some(sys_act) = trimmed.strip_prefix("system:") {
         let s = sys_act.trim().to_ascii_lowercase();
         match s.as_str() {
-            "lock" | "screenshot" | "suspend" => return Ok(MacroAction::SystemAction(s)),
+            "lock" | "screenshot" | "suspend" | "terminal" | "files" => {
+                return Ok(MacroAction::SystemAction(s))
+            }
             _ => return Err(format!("unsupported system macro: {s}")),
         }
     }
@@ -240,6 +244,7 @@ pub fn collect_system_stats(
     let disk_used_gb = (used_disk_bytes as f64 / gb) as f32;
 
     let cpu_temp_c = select_cpu_temperature(components);
+    let gpu_temp_c = select_gpu_temperature(components);
 
     SystemStatsSnapshot {
         cpu_percent,
@@ -248,9 +253,30 @@ pub fn collect_system_stats(
         disk_used_gb,
         disk_total_gb,
         cpu_temp_c,
+        gpu_temp_c,
         uptime_secs,
         sampled_at: Some(Utc::now()),
     }
+}
+
+fn select_gpu_temperature(components: &Components) -> Option<f32> {
+    for comp in components.list() {
+        let temp = comp.temperature();
+        if !temp.is_finite() || temp <= 0.0 || temp >= 150.0 {
+            continue;
+        }
+        let label = comp.label().to_ascii_lowercase();
+        if label.contains("gpu")
+            || label.contains("amdgpu")
+            || label.contains("nvidia")
+            || label.contains("radeon")
+            || label.contains("edge")
+            || label.contains("junction")
+        {
+            return Some(temp);
+        }
+    }
+    None
 }
 
 fn select_cpu_temperature(components: &Components) -> Option<f32> {
@@ -369,50 +395,207 @@ impl MacroDeckMonitorModule {
         Ok(())
     }
 
-    async fn execute_macro_by_id(&self, macro_id: &str) -> ProtoResult<String> {
-        let button = {
-            let st = self.state.read().await;
-            st.buttons.iter().find(|b| b.id == macro_id).cloned()
+    fn normalize_macro_id(macro_id: &str) -> &str {
+        match macro_id.trim() {
+            "media_toggle" => "play_pause",
+            "lock_pc" => "lock_screen",
+            other => other,
         }
-        .ok_or_else(|| ProtoError::Module(format!("macro button `{macro_id}` not found")))?;
+    }
 
-        let action = parse_safe_macro_command(&button.command).map_err(ProtoError::Module)?;
+    async fn execute_macro_by_id(&self, macro_id: &str) -> ProtoResult<Option<String>> {
+        let normalized = Self::normalize_macro_id(macro_id);
+        let button_opt = {
+            let st = self.state.read().await;
+            st.buttons
+                .iter()
+                .find(|b| b.id == macro_id || b.id == normalized)
+                .cloned()
+        };
+
+        let (resolved_id, action) = match button_opt {
+            Some(button) => {
+                let act = parse_safe_macro_command(&button.command).map_err(ProtoError::Module)?;
+                (button.id, act)
+            }
+            None => match normalized {
+                "files" => ("files".to_string(), MacroAction::SystemAction("files".to_string())),
+                "terminal" => (
+                    "terminal".to_string(),
+                    MacroAction::SystemAction("terminal".to_string()),
+                ),
+                "play_pause" => (
+                    "play_pause".to_string(),
+                    MacroAction::MediaControl("play_pause".to_string()),
+                ),
+                "lock_screen" => (
+                    "lock_screen".to_string(),
+                    MacroAction::SystemAction("lock".to_string()),
+                ),
+                "screenshot" => (
+                    "screenshot".to_string(),
+                    MacroAction::SystemAction("screenshot".to_string()),
+                ),
+                "mute_mic" => (
+                    "mute_mic".to_string(),
+                    MacroAction::MediaControl("mute_mic".to_string()),
+                ),
+                "vol_up" => (
+                    "vol_up".to_string(),
+                    MacroAction::MediaControl("vol_up".to_string()),
+                ),
+                "vol_down" => (
+                    "vol_down".to_string(),
+                    MacroAction::MediaControl("vol_down".to_string()),
+                ),
+                _ => return Ok(None),
+            },
+        };
+
         let summary = Self::run_macro_action(&action).await?;
 
         {
             let mut st = self.state.write().await;
             st.macros_executed += 1;
-            st.last_triggered_macro = Some(button.id.clone());
+            st.last_triggered_macro = Some(resolved_id.clone());
         }
 
-        info!(macro_id = %button.id, summary = %summary, "M11 macro executed");
-        Ok(summary)
+        info!(macro_id = %resolved_id, summary = %summary, "M11 macro executed");
+        Ok(Some(summary))
+    }
+
+    async fn mpris_dbus_command(method: &str) -> bool {
+        // Discover active org.mpris.MediaPlayer2.* services via busctl --user --list or qdbus6.
+        let mut services: Vec<String> = Vec::new();
+        if let Some(out) = run_cmd_output_timeout("busctl", ["--user", "--list"], 2000).await {
+            if out.status.success() {
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    if let Some(name) = line.split_whitespace().next() {
+                        if name.starts_with("org.mpris.MediaPlayer2.") {
+                            services.push(name.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        if services.is_empty() {
+            for qdbus in ["qdbus6", "qdbus-qt6", "qdbus"] {
+                if let Some(out) = run_cmd_output_timeout(qdbus, Vec::<&str>::new(), 2000).await {
+                    if out.status.success() {
+                        for line in String::from_utf8_lossy(&out.stdout).lines() {
+                            let name = line.trim();
+                            if name.starts_with("org.mpris.MediaPlayer2.") {
+                                services.push(name.to_string());
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        let mut any_ok = false;
+        for svc in services {
+            if run_cmd_status_timeout(
+                "busctl",
+                [
+                    "--user",
+                    "call",
+                    svc.as_str(),
+                    "/org/mpris/MediaPlayer2",
+                    "org.mpris.MediaPlayer2.Player",
+                    method,
+                ],
+                2000,
+            )
+            .await
+            {
+                any_ok = true;
+            } else {
+                for qdbus in ["qdbus6", "qdbus-qt6", "qdbus"] {
+                    if run_cmd_status_timeout(
+                        qdbus,
+                        [
+                            svc.as_str(),
+                            "/org/mpris/MediaPlayer2",
+                            &format!("org.mpris.MediaPlayer2.Player.{method}"),
+                        ],
+                        2000,
+                    )
+                    .await
+                    {
+                        any_ok = true;
+                        break;
+                    }
+                }
+            }
+        }
+        any_ok
+    }
+
+    fn launch_terminal() -> Option<&'static str> {
+        for bin in ["konsole", "ptyxis", "gnome-terminal", "alacritty"] {
+            if command_in_path(bin) && spawn_detached(bin, Vec::<&str>::new()) {
+                return Some(bin);
+            }
+        }
+        None
+    }
+
+    fn launch_files() -> bool {
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+        if command_in_path("dolphin") && spawn_detached("dolphin", [home.as_str()]) {
+            return true;
+        }
+        spawn_detached("xdg-open", [home.as_str()])
     }
 
     async fn run_macro_action(action: &MacroAction) -> ProtoResult<String> {
         match action {
             MacroAction::Shortcut(combo) => {
+                if combo.eq_ignore_ascii_case("ctrl+alt+t") {
+                    if let Some(term) = Self::launch_terminal() {
+                        return Ok(format!("Terminal başlatıldı ({term})"));
+                    }
+                }
                 if command_in_path("wtype") {
                     let args = CompositeWaylandBackend::combo_to_wtype_args(combo);
                     let _ = run_cmd_status_timeout("wtype", &args, 2000).await;
+                } else {
+                    let backend = CompositeWaylandBackend::detect();
+                    let _ = backend.key_combo(combo).await;
                 }
                 Ok(format!("Kısayol gönderildi: {combo}"))
             }
             MacroAction::MediaControl(kind) => {
                 match kind.as_str() {
                     "play_pause" => {
-                        if command_in_path("playerctl") {
-                            let _ = run_cmd_status_timeout("playerctl", ["play-pause"], 2000).await;
+                        let ok = if command_in_path("playerctl") {
+                            run_cmd_status_timeout("playerctl", ["play-pause"], 2000).await
+                        } else {
+                            false
+                        };
+                        if !ok {
+                            let _ = Self::mpris_dbus_command("PlayPause").await;
                         }
                     }
                     "next" => {
-                        if command_in_path("playerctl") {
-                            let _ = run_cmd_status_timeout("playerctl", ["next"], 2000).await;
+                        let ok = if command_in_path("playerctl") {
+                            run_cmd_status_timeout("playerctl", ["next"], 2000).await
+                        } else {
+                            false
+                        };
+                        if !ok {
+                            let _ = Self::mpris_dbus_command("Next").await;
                         }
                     }
                     "prev" => {
-                        if command_in_path("playerctl") {
-                            let _ = run_cmd_status_timeout("playerctl", ["previous"], 2000).await;
+                        let ok = if command_in_path("playerctl") {
+                            run_cmd_status_timeout("playerctl", ["previous"], 2000).await
+                        } else {
+                            false
+                        };
+                        if !ok {
+                            let _ = Self::mpris_dbus_command("Previous").await;
                         }
                     }
                     "mute_mic" => {
@@ -424,6 +607,7 @@ impl MacroDeckMonitorModule {
                             )
                             .await;
                         }
+                        notify_desktop("Mikrofon", "Mikrofon sessize alma değiştirildi");
                     }
                     "mute_audio" => {
                         if command_in_path("wpctl") {
@@ -434,6 +618,7 @@ impl MacroDeckMonitorModule {
                             )
                             .await;
                         }
+                        notify_desktop("Ses", "Hoparlör sessize alma değiştirildi");
                     }
                     "vol_up" => {
                         if command_in_path("wpctl") {
@@ -444,6 +629,7 @@ impl MacroDeckMonitorModule {
                             )
                             .await;
                         }
+                        notify_desktop("Ses Seviyesi", "Ses +%5 artırıldı");
                     }
                     "vol_down" => {
                         if command_in_path("wpctl") {
@@ -454,6 +640,7 @@ impl MacroDeckMonitorModule {
                             )
                             .await;
                         }
+                        notify_desktop("Ses Seviyesi", "Ses -%5 azaltıldı");
                     }
                     _ => {}
                 }
@@ -463,31 +650,44 @@ impl MacroDeckMonitorModule {
                 match kind.as_str() {
                     "lock" => {
                         if command_in_path("loginctl") {
-                            let _ =
-                                run_cmd_status_timeout("loginctl", ["lock-session"], 3000).await;
+                            if let Ok(sid) = std::env::var("XDG_SESSION_ID") {
+                                if !sid.trim().is_empty() {
+                                    let _ = run_cmd_status_timeout(
+                                        "loginctl",
+                                        ["lock-session", sid.trim()],
+                                        3000,
+                                    )
+                                    .await;
+                                } else {
+                                    let _ =
+                                        run_cmd_status_timeout("loginctl", ["lock-session"], 3000)
+                                            .await;
+                                }
+                            } else {
+                                let _ = run_cmd_status_timeout("loginctl", ["lock-session"], 3000)
+                                    .await;
+                            }
                         }
                     }
                     "screenshot" => {
-                        if command_in_path("gnome-screenshot") {
-                            let _ = Command::new("gnome-screenshot")
-                                .arg("-i")
-                                .stdin(Stdio::null())
-                                .stdout(Stdio::null())
-                                .stderr(Stdio::null())
-                                .spawn();
-                        } else if command_in_path("spectacle") {
-                            let _ = Command::new("spectacle")
-                                .stdin(Stdio::null())
-                                .stdout(Stdio::null())
-                                .stderr(Stdio::null())
-                                .spawn();
+                        let launched = if command_in_path("spectacle") {
+                            spawn_detached("spectacle", ["-b", "-n"])
+                        } else if command_in_path("gnome-screenshot") {
+                            spawn_detached("gnome-screenshot", ["-i"])
                         } else if command_in_path("grim") {
-                            let _ = Command::new("grim")
-                                .stdin(Stdio::null())
-                                .stdout(Stdio::null())
-                                .stderr(Stdio::null())
-                                .spawn();
+                            spawn_detached("grim", Vec::<&str>::new())
+                        } else {
+                            false
+                        };
+                        if launched {
+                            notify_desktop("Ekran Görüntüsü", "Ekran görüntüsü alındı");
                         }
+                    }
+                    "terminal" => {
+                        let _ = Self::launch_terminal();
+                    }
+                    "files" => {
+                        let _ = Self::launch_files();
                     }
                     "suspend" => {
                         if command_in_path("systemctl") {
@@ -513,6 +713,43 @@ impl MacroDeckMonitorModule {
             }
         }
     }
+
+    fn build_status(st: &MacroDeckState) -> ModuleStatus {
+        let summary = match st.lifecycle {
+            ModuleState::Active => format!(
+                "{} kısayol • CPU {:.0}% • RAM {}/{} MB",
+                st.buttons.len(),
+                st.latest_stats.cpu_percent,
+                st.latest_stats.ram_used_mb,
+                st.latest_stats.ram_total_mb
+            ),
+            ModuleState::Ready => format!("{} kısayol hazır", st.buttons.len()),
+            ModuleState::Inactive => "Kapalı".to_string(),
+            ModuleState::Degraded => "Kısıtlı modda".to_string(),
+            ModuleState::Error => "Kısayol hatası".to_string(),
+        };
+
+        ModuleStatus {
+            id: ModuleId::M11MacroDeckMonitor,
+            number: ModuleId::M11MacroDeckMonitor.number(),
+            title: ModuleId::M11MacroDeckMonitor.title().to_string(),
+            state: st.lifecycle,
+            enabled: st.enabled,
+            summary,
+            metrics: serde_json::json!({
+                "button_count": st.buttons.len(),
+                "monitor_enabled": st.monitor_enabled,
+                "macros_executed": st.macros_executed,
+                "last_triggered_macro": st.last_triggered_macro,
+                "cpu_percent": st.latest_stats.cpu_percent,
+                "ram_used_mb": st.latest_stats.ram_used_mb,
+                "ram_total_mb": st.latest_stats.ram_total_mb,
+                "cpu_temp_c": st.latest_stats.cpu_temp_c,
+                "gpu_temp_c": st.latest_stats.gpu_temp_c,
+                "stats": st.latest_stats,
+            }),
+        }
+    }
 }
 
 #[async_trait]
@@ -528,6 +765,7 @@ impl RoasdModule for MacroDeckMonitorModule {
         let state_ref = Arc::clone(&self.state);
         let local_device_id = ctx.local_device.device_id.clone();
         let outbound_tx = ctx.outbound_tx.clone();
+        let event_tx = ctx.event_tx.clone();
 
         let monitor_task = tokio::spawn(async move {
             let mut sys = System::new_all();
@@ -549,16 +787,18 @@ impl RoasdModule for MacroDeckMonitorModule {
                             continue;
                         }
                         let snap = collect_system_stats(&mut sys, &mut disks, &mut components);
-                        {
+                        let status_snapshot = {
                             let mut st = state_ref.write().await;
                             st.latest_stats = snap.clone();
-                        }
+                            Self::build_status(&st)
+                        };
                         let env = Envelope::new(
                             ModuleId::M11MacroDeckMonitor,
                             local_device_id.clone(),
                             snap.into_payload(),
                         );
                         let _ = outbound_tx.send(env);
+                        let _ = event_tx.send(DaemonEvent::ModuleStatusUpdated(status_snapshot));
                     }
                 }
             }
@@ -645,35 +885,7 @@ impl RoasdModule for MacroDeckMonitorModule {
 
     async fn status(&self) -> ModuleStatus {
         let st = self.state.read().await;
-        let summary = match st.lifecycle {
-            ModuleState::Active => format!(
-                "{} kısayol • CPU {:.0}% • RAM {}/{} MB",
-                st.buttons.len(),
-                st.latest_stats.cpu_percent,
-                st.latest_stats.ram_used_mb,
-                st.latest_stats.ram_total_mb
-            ),
-            ModuleState::Ready => format!("{} kısayol hazır", st.buttons.len()),
-            ModuleState::Inactive => "Kapalı".to_string(),
-            ModuleState::Degraded => "Kısıtlı modda".to_string(),
-            ModuleState::Error => "Kısayol hatası".to_string(),
-        };
-
-        ModuleStatus {
-            id: self.id(),
-            number: self.id().number(),
-            title: self.id().title().to_string(),
-            state: st.lifecycle,
-            enabled: st.enabled,
-            summary,
-            metrics: serde_json::json!({
-                "button_count": st.buttons.len(),
-                "monitor_enabled": st.monitor_enabled,
-                "macros_executed": st.macros_executed,
-                "last_triggered_macro": st.last_triggered_macro,
-                "stats": st.latest_stats,
-            }),
-        }
+        Self::build_status(&st)
     }
 
     async fn handle_ui_action(
@@ -707,7 +919,8 @@ impl RoasdModule for MacroDeckMonitorModule {
                 Ok(serde_json::json!({ "ok": true, "buttons": buttons }))
             }
             "upsert_button" => {
-                let button: MacroButton = serde_json::from_value(params)?;
+                let raw_btn = params.get("button").cloned().unwrap_or(params);
+                let button: MacroButton = serde_json::from_value(raw_btn)?;
                 parse_safe_macro_command(&button.command).map_err(ProtoError::Module)?;
                 let buttons = {
                     let mut st = self.state.write().await;
@@ -729,10 +942,13 @@ impl RoasdModule for MacroDeckMonitorModule {
                 Ok(serde_json::json!({ "ok": true, "buttons": buttons }))
             }
             "delete_button" => {
-                let id = params
+                let Some(id) = params
                     .get("id")
+                    .or_else(|| params.get("button_id"))
                     .and_then(|v| v.as_str())
-                    .ok_or_else(|| ProtoError::Module("delete_button requires `id`".to_string()))?;
+                else {
+                    return Ok(serde_json::json!({ "ok": false, "error": "missing_id" }));
+                };
                 let buttons = {
                     let mut st = self.state.write().await;
                     st.buttons.retain(|b| b.id != id);
@@ -749,14 +965,26 @@ impl RoasdModule for MacroDeckMonitorModule {
                 Ok(serde_json::json!({ "ok": true, "buttons": buttons }))
             }
             "trigger_macro" => {
-                let macro_id = params
+                let Some(macro_id) = params
                     .get("macro_id")
+                    .or_else(|| params.get("id"))
+                    .or_else(|| params.get("button_id"))
                     .and_then(|v| v.as_str())
-                    .ok_or_else(|| {
-                        ProtoError::Module("trigger_macro requires `macro_id`".to_string())
-                    })?;
-                let summary = self.execute_macro_by_id(macro_id).await?;
-                Ok(serde_json::json!({ "ok": true, "macro_id": macro_id, "summary": summary }))
+                else {
+                    return Ok(serde_json::json!({ "ok": false, "error": "missing_macro_id" }));
+                };
+                match self.execute_macro_by_id(macro_id).await? {
+                    Some(summary) => Ok(serde_json::json!({
+                        "ok": true,
+                        "macro_id": macro_id,
+                        "summary": summary
+                    })),
+                    None => Ok(serde_json::json!({
+                        "ok": false,
+                        "error": "macro_not_found",
+                        "macro_id": macro_id
+                    })),
+                }
             }
             "get_stats" => {
                 let stats = self.state.read().await.latest_stats.clone();

@@ -877,36 +877,67 @@ impl MultiTransportModule {
         target: TransportKind,
         reason: String,
         ctx: &ModuleContext,
-    ) -> TransportSnapshot {
-        let (peer_id, latency, snap) = {
+    ) -> (bool, String, TransportSnapshot) {
+        let (switched, msg, peer_id, latency, snap) = {
             let mut guard = self.state.write().await;
+            let verified = match target {
+                TransportKind::WifiLan => true,
+                TransportKind::UsbAdb
+                | TransportKind::BluetoothRfcomm
+                | TransportKind::BluetoothBle => guard
+                    .health
+                    .get(&target)
+                    .map(|h| h.available)
+                    .unwrap_or(false),
+            };
+
+            if !verified {
+                let detail = guard
+                    .health
+                    .get(&target)
+                    .map(|h| h.detail.clone())
+                    .filter(|d| !d.is_empty())
+                    .unwrap_or_else(|| {
+                        format!("{} bağlantısı doğrulanamadı", transport_label_tr(target))
+                    });
+                return (false, detail, guard.snapshot());
+            }
+
             guard.active_transport = target;
             if let Some(h) = guard.health.get_mut(&target) {
                 h.last_checked = Some(Utc::now());
-                h.detail = format!("Active ({reason})");
+                h.detail = format!("Aktif ({reason})");
             }
             let peer_id = guard.active_peer_id.clone();
             let latency = guard.heartbeat.metrics().rtt_ms;
-            (peer_id, latency, guard.snapshot())
+            (
+                true,
+                format!("{} etkinleştirildi", transport_label_tr(target)),
+                peer_id,
+                latency,
+                guard.snapshot(),
+            )
         };
 
-        let _ = ctx.event_tx.send(DaemonEvent::TransportChanged {
-            transport: target,
-            peer_id,
-            latency_ms: latency,
-        });
+        if switched {
+            let _ = ctx.event_tx.send(DaemonEvent::TransportChanged {
+                transport: target,
+                peer_id,
+                latency_ms: latency,
+            });
 
-        let env = Envelope::new(
-            ModuleId::M01MultiTransport,
-            ctx.local_device.device_id.clone(),
-            Payload::TransportSwitchRequest {
-                preferred: target,
-                reason,
-            },
-        );
-        let _ = ctx.outbound_tx.send(env);
+            let env = Envelope::new(
+                ModuleId::M01MultiTransport,
+                ctx.local_device.device_id.clone(),
+                Payload::TransportSwitchRequest {
+                    preferred: target,
+                    reason,
+                },
+            );
+            let _ = ctx.outbound_tx.send(env);
+        }
 
-        snap
+        (switched, msg, snap)
     }
 }
 
@@ -1164,22 +1195,53 @@ impl RoasdModule for MultiTransportModule {
                     .unwrap_or("manual_ui_switch")
                     .to_string();
 
-                if target == TransportKind::UsbAdb {
-                    let adb_res = setup_adb_reverse(&[ports::CONTROL_TLS_TCP]).await;
-                    if adb_res.success {
+                match target {
+                    TransportKind::UsbAdb => {
+                        let adb_res = setup_adb_reverse(&[ports::CONTROL_TLS_TCP]).await;
                         let mut guard = self.state.write().await;
                         if let Some(h) = guard.health.get_mut(&TransportKind::UsbAdb) {
-                            h.available = true;
-                            h.consecutive_failures = 0;
+                            h.available = adb_res.success;
+                            h.consecutive_failures = if adb_res.success { 0 } else { 1 };
+                            h.last_checked = Some(Utc::now());
                             h.detail = adb_res.message;
                         }
                     }
+                    TransportKind::BluetoothRfcomm | TransportKind::BluetoothBle => {
+                        let bt_powered = self.bluetooth.is_adapter_powered().await;
+                        let bt_peers = if bt_powered {
+                            self.bluetooth.scan_peers().await
+                        } else {
+                            Vec::new()
+                        };
+                        let bt_ready = bt_powered && !bt_peers.is_empty();
+                        let detail = if !bt_powered {
+                            "Bluetooth adaptörü kapalı veya kullanılamıyor".to_string()
+                        } else if bt_peers.is_empty() {
+                            "Eşleşmiş Bluetooth cihazı bulunamadı".to_string()
+                        } else {
+                            format!("Bluetooth hazır ({} cihaz)", bt_peers.len())
+                        };
+                        let mut guard = self.state.write().await;
+                        if let Some(h) = guard.health.get_mut(&target) {
+                            h.available = bt_ready;
+                            h.consecutive_failures = if bt_ready { 0 } else { 1 };
+                            h.last_checked = Some(Utc::now());
+                            h.detail = detail;
+                        }
+                    }
+                    TransportKind::WifiLan => {}
                 }
 
-                let snap = self
+                let (switched, message, snap) = self
                     .switch_transport_internal(target, reason, ctx)
                     .await;
-                Ok(serde_json::to_value(snap)?)
+                let mut val = serde_json::to_value(snap)?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("success".into(), json!(switched));
+                    obj.insert("switched".into(), json!(switched));
+                    obj.insert("message".into(), json!(message));
+                }
+                Ok(val)
             }
             "adb_reverse" => {
                 let extra_ports: Vec<u16> = params
@@ -1443,7 +1505,7 @@ async fn handle_tcp_connection(
                 if frame.kind == FrameKind::JsonEnvelope {
                     match frame.into_envelope() {
                         Ok(env) => {
-                            match &env.payload {
+                            let handled_inline = match &env.payload {
                                 Payload::Hello(dev) => {
                                     let (conn_id, latency_ms) = {
                                         let mut guard = state.write().await;
@@ -1461,6 +1523,7 @@ async fn handle_tcp_connection(
                                         peer_id: Some(dev.device_id.clone()),
                                         latency_ms,
                                     });
+                                    true
                                 }
                                 Payload::Ping { seq, sent_unix_ms } => {
                                     let pong = Envelope::new(
@@ -1475,6 +1538,7 @@ async fn handle_tcp_connection(
                                     if let Ok(pong_frame) = Frame::from_envelope(&pong) {
                                         let _ = write_tx.try_send(pong_frame);
                                     }
+                                    true
                                 }
                                 Payload::Pong { seq, sent_unix_ms, .. } => {
                                     let now_ms = Utc::now().timestamp_millis();
@@ -1492,10 +1556,13 @@ async fn handle_tcp_connection(
                                             peer.last_seen = Utc::now();
                                         }
                                     }
+                                    true
                                 }
-                                _ => {}
+                                _ => false,
+                            };
+                            if !handled_inline {
+                                let _ = ctx.event_tx.send(DaemonEvent::IncomingEnvelope(env));
                             }
-                            let _ = ctx.event_tx.send(DaemonEvent::IncomingEnvelope(env));
                         }
                         Err(err) => {
                             warn!(%remote_addr, "Malformed JSON envelope: {err}");
@@ -1815,21 +1882,35 @@ mod tests {
             other => panic!("expected Pong, got {other:?}"),
         }
 
-        let switched = module
+        // Without a verified USB-ADB device, switching to usb_adb must not falsely flip active_transport.
+        let unverified = module
             .handle_ui_action(
                 "switch_transport",
-                json!({ "transport": "usb_adb", "reason": "test_switch" }),
+                json!({ "transport": "usb_adb", "reason": "test_switch_unverified" }),
                 &ctx,
             )
             .await
             .expect("switch_transport action");
-        assert_eq!(switched["active_transport"], json!("usb_adb"));
+        assert_eq!(unverified["success"], json!(false));
+        assert_eq!(unverified["active_transport"], json!("wifi_lan"));
+
+        // Switching to an available transport (wifi_lan) succeeds and emits events.
+        let switched = module
+            .handle_ui_action(
+                "switch_transport",
+                json!({ "transport": "wifi_lan", "reason": "test_switch" }),
+                &ctx,
+            )
+            .await
+            .expect("switch_transport wifi_lan");
+        assert_eq!(switched["success"], json!(true));
+        assert_eq!(switched["active_transport"], json!("wifi_lan"));
 
         let evt = event_rx.try_recv().expect("DaemonEvent::TransportChanged");
         assert!(matches!(
             evt,
             DaemonEvent::TransportChanged {
-                transport: TransportKind::UsbAdb,
+                transport: TransportKind::WifiLan,
                 ..
             }
         ));
@@ -1838,7 +1919,7 @@ mod tests {
         assert!(matches!(
             out.payload,
             Payload::TransportSwitchRequest {
-                preferred: TransportKind::UsbAdb,
+                preferred: TransportKind::WifiLan,
                 ..
             }
         ));

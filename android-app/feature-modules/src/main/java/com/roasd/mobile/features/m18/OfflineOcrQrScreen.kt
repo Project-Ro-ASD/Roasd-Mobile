@@ -1,7 +1,10 @@
 package com.roasd.mobile.features.m18
 
 import android.Manifest
+import android.content.ClipboardManager
+import android.content.Context
 import android.graphics.Bitmap
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -24,6 +27,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -54,7 +58,6 @@ data class LocalScanHistoryEntry(
  */
 object OfflineCaptureAnalyzer {
     fun inspectCapturedBitmap(bitmap: Bitmap, kind: OcrScanKind): String {
-        val pixels = bitmap.width * bitmap.height
         var darkPixels = 0
         val step = (bitmap.width / 32).coerceAtLeast(1)
         var sampled = 0
@@ -74,7 +77,7 @@ object OfflineCaptureAnalyzer {
             y += step
         }
         val contrastRatio = if (sampled > 0) (darkPixels * 100) / sampled else 0
-        return "[${kind.label} Yakalandı · ${bitmap.width}x${bitmap.height} (${pixels / 1000}K px, kontrast %$contrastRatio)] Metni aşağıda düzenleyip bilgisayara gönderin."
+        return "${kind.label} yakalandı (${bitmap.width}×${bitmap.height}, kontrast %$contrastRatio). Metni aşağıya girip bilgisayara gönderebilirsiniz."
     }
 }
 
@@ -83,10 +86,12 @@ fun OfflineOcrQrScreen(
     bridge: FeatureBridge,
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
     var selectedKind by remember { mutableStateOf(OcrScanKind.OCR_TEXT) }
     var scannedContent by remember { mutableStateOf("") }
     var injectIntoActiveWindow by remember { mutableStateOf(true) }
-    var captureMeta by remember { mutableStateOf("Tarama tamamen telefonda yapılır, internet gerekmez") }
+    var captureMeta by remember { mutableStateOf("Metin veya QR içeriğini girin, panodan alın veya kamerayla çekin") }
+    var statusMessage by remember { mutableStateOf<String?>(null) }
     var history by remember { mutableStateOf<List<LocalScanHistoryEntry>>(emptyList()) }
 
     val cameraPreviewLauncher = rememberLauncherForActivityResult(
@@ -96,9 +101,7 @@ fun OfflineOcrQrScreen(
             captureMeta = runCatching {
                 OfflineCaptureAnalyzer.inspectCapturedBitmap(bitmap, selectedKind)
             }.getOrDefault("Görüntü alındı")
-            if (scannedContent.isBlank()) {
-                scannedContent = "Taranan ${selectedKind.label} içeriği"
-            }
+            statusMessage = "Görüntü yakalandı — metni aşağıya yazabilir veya panodan alabilirsiniz."
         }
     }
 
@@ -107,6 +110,27 @@ fun OfflineOcrQrScreen(
     ) { granted ->
         if (granted) {
             runCatching { cameraPreviewLauncher.launch(null) }
+        }
+    }
+
+    fun importFromClipboard() {
+        val clipboard = runCatching {
+            context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        }.getOrNull()
+        val clipText = runCatching {
+            clipboard?.primaryClip
+                ?.takeIf { it.itemCount > 0 }
+                ?.getItemAt(0)
+                ?.coerceToText(context)
+                ?.toString()
+                ?.trim()
+        }.getOrNull()
+        if (!clipText.isNullOrBlank()) {
+            scannedContent = clipText
+            statusMessage = "Panodan metin alındı."
+        } else {
+            statusMessage = "Panoda alınabilecek metin bulunamadı."
+            runCatching { Toast.makeText(context, "Pano boş", Toast.LENGTH_SHORT).show() }
         }
     }
 
@@ -122,6 +146,13 @@ fun OfflineOcrQrScreen(
 
         history = (listOf(LocalScanHistoryEntry(selectedKind, content, injectIntoActiveWindow)) + history).take(10)
         scannedContent = ""
+        val confirmation = if (injectIntoActiveWindow) {
+            "Bilgisayara gönderildi ve yazıldı."
+        } else {
+            "Bilgisayara gönderildi (panoya kopyalandı)."
+        }
+        statusMessage = confirmation
+        runCatching { Toast.makeText(context, confirmation, Toast.LENGTH_SHORT).show() }
     }
 
     Column(
@@ -152,15 +183,18 @@ fun OfflineOcrQrScreen(
 
         CleanCard(
             title = "Gönderilecek Metin",
-            subtitle = "Göndermeden önce düzenleyebilirsiniz",
+            subtitle = "QR veya metin içeriğini yazın ya da panodan alın",
         ) {
             OutlinedTextField(
                 value = scannedContent,
-                onValueChange = { scannedContent = it },
+                onValueChange = {
+                    scannedContent = it
+                    if (statusMessage != null) statusMessage = null
+                },
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 110.dp),
-                label = { Text("Taranan içerik") },
+                label = { Text("QR veya metin içeriği") },
             )
 
             CleanToggleRow(
@@ -170,12 +204,32 @@ fun OfflineOcrQrScreen(
                 onCheckedChange = { injectIntoActiveWindow = it },
             )
 
-            CleanActionButton(
-                label = "Gönder",
+            Row(
                 modifier = Modifier.fillMaxWidth(),
-                enabled = scannedContent.isNotBlank(),
-                onClick = { dispatchScanResult() },
-            )
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                CleanActionButton(
+                    label = "Panodan Al",
+                    isSecondary = true,
+                    modifier = Modifier.weight(1f),
+                    onClick = { importFromClipboard() },
+                )
+                CleanActionButton(
+                    label = "Bilgisayara Gönder",
+                    modifier = Modifier.weight(1.3f),
+                    enabled = scannedContent.isNotBlank(),
+                    onClick = { dispatchScanResult() },
+                )
+            }
+
+            statusMessage?.let { msg ->
+                Text(
+                    text = msg,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
         }
 
         if (history.isNotEmpty()) {

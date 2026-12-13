@@ -28,7 +28,9 @@ import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLDecoder
+import java.net.URLEncoder
 import java.security.SecureRandom
+import java.util.Base64
 import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
@@ -200,9 +202,10 @@ class M04SafWebDavServer(
             }
 
             val authHeader = headers["authorization"].orEmpty()
-            if (authHeader != "Bearer $expectedToken") {
+            if (!isAuthorized(authHeader, expectedToken)) {
                 val resp = buildString {
                     append("HTTP/1.1 401 Unauthorized\r\n")
+                    append("WWW-Authenticate: Basic realm=\"Roasd\", charset=\"UTF-8\"\r\n")
                     append("WWW-Authenticate: Bearer realm=\"Roasd\"\r\n")
                     append("Content-Length: 12\r\n")
                     append("Connection: close\r\n\r\n")
@@ -302,7 +305,7 @@ class M04SafWebDavServer(
                 val lastMod = DateTimeFormatter.RFC_1123_DATE_TIME
                     .format(Instant.ofEpochMilli(doc.lastModified().takeIf { it > 0 } ?: System.currentTimeMillis()).atOffset(ZoneOffset.UTC))
                 append("  <D:response>\n")
-                append("    <D:href>${escapeXml(href)}</D:href>\n")
+                append("    <D:href>${escapeXml(encodeHrefPath(href))}</D:href>\n")
                 append("    <D:propstat>\n")
                 append("      <D:prop>\n")
                 append("        <D:displayname>${escapeXml(doc.name ?: "root")}</D:displayname>\n")
@@ -489,6 +492,40 @@ class M04SafWebDavServer(
             }
             null
         }.getOrNull()
+    }
+
+    private fun isAuthorized(authHeader: String, expectedToken: String): Boolean {
+        if (authHeader == "Bearer $expectedToken") return true
+        if (authHeader.startsWith("Basic ", ignoreCase = true)) {
+            val encoded = authHeader.substring(6).trim()
+            val decoded = runCatching {
+                String(Base64.getDecoder().decode(encoded), Charsets.UTF_8)
+            }.getOrNull() ?: return false
+            val colonIdx = decoded.indexOf(':')
+            if (colonIdx >= 0) {
+                val password = decoded.substring(colonIdx + 1)
+                if (password == expectedToken) return true
+            }
+        }
+        return false
+    }
+
+    private fun encodeHrefPath(rawHref: String): String {
+        if (rawHref.isEmpty() || rawHref == "/") return "/"
+        val trailingSlash = rawHref.endsWith("/")
+        val encodedSegments = rawHref
+            .split("/")
+            .filter { it.isNotEmpty() }
+            .map { seg ->
+                runCatching {
+                    URLEncoder.encode(seg, "UTF-8").replace("+", "%20")
+                }.getOrDefault(seg)
+            }
+        return buildString {
+            append("/")
+            append(encodedSegments.joinToString("/"))
+            if (trailingSlash && encodedSegments.isNotEmpty()) append("/")
+        }
     }
 
     private fun escapeXml(input: String): String = input

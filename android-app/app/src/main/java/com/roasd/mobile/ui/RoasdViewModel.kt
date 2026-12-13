@@ -17,8 +17,10 @@ import com.roasd.mobile.modules.TransferItemState
 import com.roasd.mobile.modules.TransportStatus
 import com.roasd.mobile.modules.WebDavServerState
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
@@ -69,9 +71,8 @@ class RoasdViewModel : ViewModel() {
         .flatMapLatest { svc -> svc?.pairingDiagnostics?.state ?: flowOf(PairingDiagnosticsState()) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), PairingDiagnosticsState())
 
-    val incomingFeatureEvent: StateFlow<IncomingFeatureEvent?> = serviceFlow
-        .flatMapLatest { svc -> svc?.incomingFeatureEvent ?: flowOf(null) }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+    val incomingFeatureEvents: Flow<IncomingFeatureEvent> = serviceFlow
+        .flatMapLatest { svc -> svc?.incomingFeatureEvents ?: emptyFlow() }
 
     fun scanNetwork() {
         serviceFlow.value?.transportManager?.triggerUdpDiscoveryBroadcast()
@@ -114,8 +115,20 @@ class RoasdViewModel : ViewModel() {
     }
 
     fun pushClipboardText(text: String) {
-        serviceFlow.value?.clipboardModule?.pushLocalClipManually(text)
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) {
+            serviceFlow.value?.clipboardModule?.pushCurrentClipboardNow()
+        } else {
+            serviceFlow.value?.clipboardModule?.pushLocalClipManually(trimmed)
+        }
     }
+
+    fun syncClipboardOnFocus() {
+        serviceFlow.value?.clipboardModule?.syncClipboardOnFocus()
+    }
+
+    fun signWithDeviceKey(message: ByteArray): String? =
+        serviceFlow.value?.signWithDeviceKey(message)
 
     fun copyClipboardItem(text: String) {
         serviceFlow.value?.clipboardModule?.copyAndSyncText(text)

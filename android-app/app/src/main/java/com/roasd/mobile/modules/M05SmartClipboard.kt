@@ -8,6 +8,8 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Build
 import android.os.PersistableBundle
+import android.widget.Toast
+import androidx.core.content.FileProvider
 import com.roasd.mobile.core.ClipboardUpdateData
 import com.roasd.mobile.core.Envelope
 import com.roasd.mobile.core.ModuleId
@@ -22,6 +24,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.util.Base64
 import java.util.UUID
 
@@ -149,6 +152,9 @@ class M05SmartClipboard(
     @Volatile
     private var lastAppliedRemoteAtMs: Long = 0L
 
+    @Volatile
+    private var lastSyncedLocalSignature: String? = null
+
     private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
         runCatching { onLocalClipboardChanged() }
     }
@@ -167,6 +173,29 @@ class M05SmartClipboard(
 
     fun clearHistory() {
         _history.value = historyBuffer.clear()
+    }
+
+    /**
+     * Triggered when MainActivity gains window focus so Android 10+ clipboard reads
+     * succeed even if the user copied something while the app was backgrounded.
+     */
+    fun syncClipboardOnFocus() {
+        runCatching { onLocalClipboardChanged(force = false) }
+    }
+
+    /**
+     * Reads the current foreground system clipboard and pushes it immediately to Fedora.
+     * Falls back to [fallbackText] when provided and non-blank.
+     */
+    fun pushCurrentClipboardNow(fallbackText: String? = null): Boolean {
+        val pushedFromSystem = runCatching { onLocalClipboardChanged(force = true) }.getOrDefault(false)
+        if (pushedFromSystem) return true
+        val text = fallbackText?.trim().orEmpty()
+        if (text.isNotEmpty()) {
+            pushLocalClipManually(text)
+            return true
+        }
+        return false
     }
 
     fun copyAndSyncText(text: String) {
@@ -233,8 +262,31 @@ class M05SmartClipboard(
             )
             _history.value = historyBuffer.add(item)
 
+            val imageB64 = data.imageB64
+            var appliedImage = false
+            if (!imageB64.isNullOrBlank()) {
+                appliedImage = runCatching {
+                    val bytes = Base64.getDecoder().decode(imageB64)
+                    val dir = File(context.cacheDir, "clipboard").apply { mkdirs() }
+                    val pngFile = File(dir, "clip_${System.currentTimeMillis()}.png")
+                    pngFile.writeBytes(bytes)
+                    val uri = FileProvider.getUriForFile(
+                        context,
+                        "${context.packageName}.fileprovider",
+                        pngFile
+                    )
+                    lastAppliedRemoteAtMs = System.currentTimeMillis()
+                    val clip = ClipData.newUri(context.contentResolver, "Bilgisayar Görseli", uri)
+                    withContext(Dispatchers.Main.immediate) {
+                        clipboardManager?.setPrimaryClip(clip)
+                        Toast.makeText(context, "Bilgisayar panosundan görsel alındı", Toast.LENGTH_SHORT).show()
+                    }
+                    true
+                }.getOrDefault(false)
+            }
+
             val text = data.text
-            if (!text.isNullOrEmpty()) {
+            if (!appliedImage && !text.isNullOrEmpty()) {
                 lastAppliedRemoteText = text
                 lastAppliedRemoteAtMs = System.currentTimeMillis()
                 val clip = ClipData.newPlainText("Bilgisayar Panosu", text).apply {
@@ -251,13 +303,13 @@ class M05SmartClipboard(
         }
     }
 
-    private fun onLocalClipboardChanged() {
-        runCatching {
-            val manager = clipboardManager ?: return
-            val clip = runCatching { manager.primaryClip }.getOrNull() ?: return
-            if (clip.itemCount == 0) return
+    private fun onLocalClipboardChanged(force: Boolean = false): Boolean {
+        return runCatching {
+            val manager = clipboardManager ?: return false
+            val clip = runCatching { manager.primaryClip }.getOrNull() ?: return false
+            if (clip.itemCount == 0) return false
 
-            val description = clip.description ?: return
+            val description = clip.description ?: return false
             val androidSensitive = runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     description.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE, false) == true
@@ -266,15 +318,21 @@ class M05SmartClipboard(
                 }
             }.getOrDefault(false)
 
-            val item = runCatching { clip.getItemAt(0) }.getOrNull() ?: return
+            val item = runCatching { clip.getItemAt(0) }.getOrNull() ?: return false
             val text = runCatching { item.coerceToText(context)?.toString() }.getOrNull()
             val uri = runCatching { item.uri }.getOrNull()
 
-            if (text != null &&
+            if (!force && text != null &&
                 text == lastAppliedRemoteText &&
                 System.currentTimeMillis() - lastAppliedRemoteAtMs < 3000L
             ) {
-                return
+                return false
+            }
+
+            val signature = "${text.orEmpty()}|${uri?.toString().orEmpty()}"
+            if (signature == "|") return false
+            if (!force && signature == lastSyncedLocalSignature) {
+                return false
             }
 
             if (_privacyFilterEnabled.value && ClipboardPrivacyFilter.isSensitive(text, androidSensitive)) {
@@ -286,9 +344,10 @@ class M05SmartClipboard(
                         sensitiveBlocked = true
                     )
                 )
-                return
+                return false
             }
 
+            lastSyncedLocalSignature = signature
             scope.launch(Dispatchers.IO) {
                 runCatching {
                     val imageB64 = if (uri != null && runCatching { description.hasMimeType("image/*") }.getOrDefault(false)) {
@@ -324,7 +383,8 @@ class M05SmartClipboard(
                     )
                 }
             }
-        }
+            true
+        }.getOrDefault(false)
     }
 
     private fun encodeImageUriToPngB64(uri: android.net.Uri): String? {

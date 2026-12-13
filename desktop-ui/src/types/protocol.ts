@@ -373,6 +373,7 @@ export type SectionId = 'overview' | 'files' | 'media' | 'smart';
 export interface TransferItem {
   id: string;
   relativePath: string;
+  localPath?: string;
   direction: 'phone_to_pc' | 'pc_to_phone';
   totalBytes: number;
   transferredBytes: number;

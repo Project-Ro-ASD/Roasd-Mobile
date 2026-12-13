@@ -204,6 +204,15 @@ fun FilesSyncClipboardScreen(
                 }
 
                 Spacer(modifier = Modifier.height(10.dp))
+                OutlinedButton(
+                    onClick = { onPushClipboardText("") },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text("Panoyu Gönder")
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -221,6 +230,8 @@ fun FilesSyncClipboardScreen(
                             if (quickClipText.isNotBlank()) {
                                 onPushClipboardText(quickClipText)
                                 quickClipText = ""
+                            } else {
+                                onPushClipboardText("")
                             }
                         },
                         shape = RoundedCornerShape(10.dp)

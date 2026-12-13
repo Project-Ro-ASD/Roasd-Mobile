@@ -338,6 +338,7 @@ impl ResumableTransferModule {
             if verified {
                 fs::rename(&part_path, &final_path).await?;
                 let _ = fs::remove_file(&meta_path).await;
+                notify_inbound_complete(&final_path);
             }
             let mut guard = self.inner.write().await;
             if let Some(rec) = guard.transfers.get_mut(&transfer_id) {
@@ -462,6 +463,7 @@ impl ResumableTransferModule {
                     sha256 = %computed,
                     "Transfer completed and SHA-256 verified"
                 );
+                notify_inbound_complete(&record.local_path);
             } else {
                 warn!(
                     transfer_id = %transfer_id,
@@ -832,26 +834,51 @@ impl RoasdModule for ResumableTransferModule {
                 let raw_path = params
                     .get("path")
                     .and_then(|v| v.as_str())
-                    .ok_or_else(|| ProtoError::Module("missing 'path' parameter".to_string()))?;
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let Some(raw_path) = raw_path else {
+                    return Ok(json!({
+                        "queued": false,
+                        "reason": "missing_path",
+                        "error": "Dosya yolu belirtilmedi",
+                    }));
+                };
                 let chunk_size = params
                     .get("chunk_size")
                     .and_then(|v| v.as_u64())
                     .map(|v| v as u32)
                     .unwrap_or(DEFAULT_CHUNK_SIZE);
                 let src_path = expand_user_path(raw_path);
-                let meta = fs::metadata(&src_path).await?;
+                let meta = match fs::metadata(&src_path).await {
+                    Ok(m) => m,
+                    Err(err) => {
+                        return Ok(json!({
+                            "queued": false,
+                            "reason": "not_found",
+                            "path": src_path,
+                            "error": format!("Dosya bulunamadı: {}", err),
+                        }));
+                    }
+                };
 
                 if meta.is_file() {
+                    let default_name = src_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "file.bin".to_string());
                     let rel = params
                         .get("relative_path")
                         .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| {
+                            !s.is_empty()
+                                && !s.starts_with('/')
+                                && !s.starts_with('\\')
+                                && !Path::new(s).is_absolute()
+                                && sanitize_relative_path(s).is_ok()
+                        })
                         .map(|s| s.to_string())
-                        .unwrap_or_else(|| {
-                            src_path
-                                .file_name()
-                                .map(|n| n.to_string_lossy().to_string())
-                                .unwrap_or_else(|| "file.bin".to_string())
-                        });
+                        .unwrap_or(default_name);
                     let record = self
                         .queue_outbound_file(src_path, rel, chunk_size, ctx)
                         .await?;
@@ -859,6 +886,7 @@ impl RoasdModule for ResumableTransferModule {
                         .event_tx
                         .send(DaemonEvent::ModuleStatusUpdated(self.status().await));
                     Ok(json!({
+                        "queued": true,
                         "transfer_id": record.transfer_id,
                         "record": record,
                     }))
@@ -881,14 +909,16 @@ impl RoasdModule for ResumableTransferModule {
                         .event_tx
                         .send(DaemonEvent::ModuleStatusUpdated(self.status().await));
                     Ok(json!({
+                        "queued": true,
                         "queued_count": queued.len(),
                         "transfers": queued,
                     }))
                 } else {
-                    Err(ProtoError::Module(format!(
-                        "unsupported file type: {}",
-                        src_path.display()
-                    )))
+                    Ok(json!({
+                        "queued": false,
+                        "reason": "unsupported_file_type",
+                        "error": format!("Desteklenmeyen dosya türü: {}", src_path.display()),
+                    }))
                 }
             }
             "list_transfers" => {
@@ -923,14 +953,23 @@ impl RoasdModule for ResumableTransferModule {
                 }))
             }
             "cancel_transfer" => {
-                let id_str = params
+                let Some(id_str) = params
                     .get("transfer_id")
                     .and_then(|v| v.as_str())
-                    .ok_or_else(|| {
-                        ProtoError::Module("missing 'transfer_id' parameter".to_string())
-                    })?;
-                let transfer_id = Uuid::parse_str(id_str)
-                    .map_err(|e| ProtoError::Module(format!("invalid transfer_id: {}", e)))?;
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Ok(json!({
+                        "cancelled": false,
+                        "reason": "not_found",
+                    }));
+                };
+                let Ok(transfer_id) = Uuid::parse_str(id_str) else {
+                    return Ok(json!({
+                        "cancelled": false,
+                        "reason": "not_found",
+                    }));
+                };
                 let cleanup = params
                     .get("cleanup")
                     .and_then(|v| v.as_bool())
@@ -950,10 +989,10 @@ impl RoasdModule for ResumableTransferModule {
                             None
                         }
                     } else {
-                        return Err(ProtoError::Module(format!(
-                            "transfer not found: {}",
-                            transfer_id
-                        )));
+                        return Ok(json!({
+                            "cancelled": false,
+                            "reason": "not_found",
+                        }));
                     };
                     refresh_module_state(&mut guard);
                     target
@@ -971,6 +1010,64 @@ impl RoasdModule for ResumableTransferModule {
                 Ok(json!({
                     "cancelled": true,
                     "transfer_id": transfer_id,
+                }))
+            }
+            "open_file" => {
+                let resolved_path: Option<PathBuf> = if let Some(raw) = params
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(expand_user_path(raw))
+                } else if let Some(id_str) = params
+                    .get("transfer_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                {
+                    if let Ok(tid) = Uuid::parse_str(id_str) {
+                        self.inner
+                            .read()
+                            .await
+                            .transfers
+                            .get(&tid)
+                            .map(|r| r.local_path.clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let Some(target) = resolved_path else {
+                    return Ok(json!({
+                        "opened": false,
+                        "reason": "not_found",
+                    }));
+                };
+
+                let opened = if target.exists() {
+                    crate::spawn_reveal_file(&target)
+                } else if let Some(parent) = target.parent().filter(|p| p.exists()) {
+                    crate::spawn_open_dir(parent)
+                } else {
+                    let dl = self.download_dir().await;
+                    let _ = fs::create_dir_all(&dl).await;
+                    crate::spawn_open_dir(&dl)
+                };
+
+                Ok(json!({
+                    "opened": opened,
+                    "path": target,
+                }))
+            }
+            "open_download_dir" => {
+                let dir = self.download_dir().await;
+                let _ = fs::create_dir_all(&dir).await;
+                let opened = crate::spawn_open_dir(&dir);
+                Ok(json!({
+                    "opened": opened,
+                    "path": dir,
                 }))
             }
             other => Err(ProtoError::Module(format!(
@@ -995,6 +1092,7 @@ async fn stream_outbound_chunks(
     let chunk_size = record.chunk_size.clamp(1024, 4 * 1024 * 1024) as usize;
     let mut buf = vec![0u8; chunk_size];
     let mut offset = start_offset;
+    let mut chunks_sent: u64 = 0;
 
     loop {
         if cancel_flag.load(Ordering::SeqCst) {
@@ -1029,9 +1127,24 @@ async fn stream_outbound_chunks(
                 rec.updated_at = Utc::now();
             }
         }
+
+        chunks_sent += 1;
+        if chunks_sent % 4 == 0 {
+            tokio::task::yield_now().await;
+        }
     }
 
     Ok(())
+}
+
+fn notify_inbound_complete(final_path: &Path) {
+    let filename = final_path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| final_path.display().to_string());
+    let body = format!("{} — Klasörde açılıyor", filename);
+    crate::spawn_notify("Dosya Alındı", &body);
+    crate::spawn_reveal_file(final_path);
 }
 
 fn refresh_module_state(guard: &mut TransferInner) {
@@ -1449,5 +1562,39 @@ mod tests {
         let (norm, buf) = sanitize_relative_path("DCIM\\Camera\\IMG_001.jpg").unwrap();
         assert_eq!(norm, "DCIM/Camera/IMG_001.jpg");
         assert_eq!(buf, PathBuf::from("DCIM").join("Camera").join("IMG_001.jpg"));
+    }
+
+    #[tokio::test]
+    async fn test_forgiving_cancel_and_absolute_relative_path() {
+        let tmp_dir = std::env::temp_dir().join(format!("roasd-m02-forgive-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp_dir).await.unwrap();
+        let sample = tmp_dir.join("notes.txt");
+        fs::write(&sample, b"hello").await.unwrap();
+
+        let ctx = test_context();
+        let module = ResumableTransferModule::with_download_dir(tmp_dir.clone());
+        module.start(ctx.clone()).await.unwrap();
+
+        // Invalid UUID cancel returns clean JSON, never Err
+        let res = module
+            .handle_ui_action("cancel_transfer", json!({ "transfer_id": "not-a-uuid" }), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(res["cancelled"], json!(false));
+        assert_eq!(res["reason"], json!("not_found"));
+
+        // send_file with absolute relative_path defaults to file_name() instead of failing
+        let send_res = module
+            .handle_ui_action(
+                "send_file",
+                json!({ "path": sample, "relative_path": "/abs/path/ignored.txt" }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(send_res["queued"], json!(true));
+        assert_eq!(send_res["record"]["relative_path"], json!("notes.txt"));
+
+        let _ = fs::remove_dir_all(&tmp_dir).await;
     }
 }

@@ -136,6 +136,9 @@ class M01TransportManager(
     @Volatile
     private var lastPongAtMs: Long = 0L
 
+    @Volatile
+    private var isStarted: Boolean = false
+
     private var nsdManager: NsdManager? = null
     private var nsdListener: NsdManager.DiscoveryListener? = null
     private var multicastLock: WifiManager.MulticastLock? = null
@@ -159,6 +162,7 @@ class M01TransportManager(
     }
 
     fun start() {
+        isStarted = true
         runCatching { startNsdDiscovery() }
         runCatching { startUdpDiscoveryLoop() }
         runCatching { startHeartbeatLoop() }
@@ -166,6 +170,7 @@ class M01TransportManager(
     }
 
     fun stop() {
+        isStarted = false
         runCatching { autoFailoverJob?.cancel() }
         runCatching { heartbeatJob?.cancel() }
         runCatching { udpDiscoveryJob?.cancel() }
@@ -463,6 +468,8 @@ class M01TransportManager(
         disconnectInternal("Bağlanılıyor...")
         activeConnection = channel
         lastPongAtMs = System.currentTimeMillis()
+        // Pause mDNS discovery while connected to avoid background radio/CPU churn
+        runCatching { stopNsdDiscovery() }
         _status.update {
             it.copy(
                 connected = true,
@@ -519,9 +526,13 @@ class M01TransportManager(
                 statusMessage = reason
             )
         }
+        if (isStarted && nsdListener == null) {
+            runCatching { startNsdDiscovery() }
+        }
     }
 
     private fun startNsdDiscovery() {
+        if (activeConnection != null || nsdListener != null) return
         runCatching {
             val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
             multicastLock = runCatching {
@@ -541,6 +552,7 @@ class M01TransportManager(
                 override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
 
                 override fun onServiceFound(serviceInfo: NsdServiceInfo) {
+                    if (activeConnection != null) return
                     runCatching {
                         @Suppress("DEPRECATION")
                         manager.resolveService(serviceInfo, object : NsdManager.ResolveListener {
@@ -604,8 +616,14 @@ class M01TransportManager(
                     bind(InetSocketAddress(RoasdPorts.DISCOVERY_UDP))
                 }
                 val buf = ByteArray(4096)
+                var lastBroadcastMs = 0L
                 while (isActive) {
-                    triggerUdpDiscoveryBroadcast()
+                    val now = System.currentTimeMillis()
+                    val broadcastIntervalMs = if (activeConnection != null) 30_000L else 5_000L
+                    if (now - lastBroadcastMs >= broadcastIntervalMs) {
+                        lastBroadcastMs = now
+                        triggerUdpDiscoveryBroadcast()
+                    }
                     try {
                         val packet = DatagramPacket(buf, buf.size)
                         socket.receive(packet)

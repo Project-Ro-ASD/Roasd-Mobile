@@ -47,9 +47,9 @@ fun PipeWireMixerScreen(
     bridge: FeatureBridge,
     modifier: Modifier = Modifier,
 ) {
-    val incoming by bridge.incomingEvents.collectAsState()
     val isConnected by bridge.isConnected.collectAsState()
     var streams by remember { mutableStateOf<List<PipeWireAudioStream>>(emptyList()) }
+    var draggingVolumes by remember { mutableStateOf<Map<Int, Float>>(emptyMap()) }
     var liveSynced by remember { mutableStateOf(false) }
 
     fun requestRefresh() {
@@ -60,25 +60,30 @@ fun PipeWireMixerScreen(
         )
     }
 
+    LaunchedEffect(Unit) {
+        requestRefresh()
+    }
+
     LaunchedEffect(isConnected) {
         if (isConnected) requestRefresh()
     }
 
-    LaunchedEffect(incoming) {
-        val env = incoming ?: return@LaunchedEffect
-        if (env.moduleId == FeatureModuleIds.M09_PIPEWIRE_MIXER && env.type == "mixer_snapshot") {
-            val arr = env.dataAsJsonObject().optJSONArray("streams") ?: JSONArray()
-            val parsed = arr.toJsonObjectList().map { obj ->
-                PipeWireAudioStream(
-                    streamId = obj.optInt("stream_id"),
-                    appName = obj.optString("app_name", "Uygulama"),
-                    mediaName = obj.optString("media_name", ""),
-                    volume = obj.optDouble("volume", 1.0).toFloat().coerceIn(0f, 1.5f),
-                    muted = obj.optBoolean("muted", false),
-                )
+    LaunchedEffect(bridge) {
+        bridge.incomingEvents.collect { env ->
+            if (env.moduleId == FeatureModuleIds.M09_PIPEWIRE_MIXER && env.type == "mixer_snapshot") {
+                val arr = env.dataAsJsonObject().optJSONArray("streams") ?: JSONArray()
+                val parsed = arr.toJsonObjectList().map { obj ->
+                    PipeWireAudioStream(
+                        streamId = obj.optInt("stream_id"),
+                        appName = obj.optString("app_name", "Uygulama"),
+                        mediaName = obj.optString("media_name", ""),
+                        volume = obj.optDouble("volume", 1.0).toFloat().coerceIn(0f, 1.5f),
+                        muted = obj.optBoolean("muted", false),
+                    )
+                }
+                streams = parsed
+                liveSynced = true
             }
-            streams = parsed
-            liveSynced = true
         }
     }
 
@@ -152,7 +157,8 @@ fun PipeWireMixerScreen(
                     if (idx > 0) {
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                     }
-                    val pct = (stream.volume * 100f).roundToInt()
+                    val sliderVolume = draggingVolumes[stream.streamId] ?: stream.volume
+                    val pct = (sliderVolume * 100f).roundToInt()
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -186,10 +192,15 @@ fun PipeWireMixerScreen(
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             Slider(
-                                value = stream.volume,
+                                value = sliderVolume,
                                 onValueChange = { v ->
+                                    draggingVolumes = draggingVolumes + (stream.streamId to v.coerceIn(0f, 1.5f))
+                                },
+                                onValueChangeFinished = {
+                                    val finalVolume = draggingVolumes[stream.streamId] ?: stream.volume
+                                    draggingVolumes = draggingVolumes - stream.streamId
                                     dispatchStreamUpdate(
-                                        stream.copy(volume = v.coerceIn(0f, 1.5f), muted = false),
+                                        stream.copy(volume = finalVolume.coerceIn(0f, 1.5f), muted = false),
                                     )
                                 },
                                 valueRange = 0f..1.5f,

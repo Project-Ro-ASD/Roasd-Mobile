@@ -66,6 +66,10 @@ export class RoasdClient {
     return this.mode;
   }
 
+  public getHttpBase(): string {
+    return this.httpBase;
+  }
+
   private setMode(next: ConnectionMode): void {
     if (this.mode !== next) {
       this.mode = next;
@@ -73,7 +77,7 @@ export class RoasdClient {
     }
   }
 
-  private async fetchJson<T>(path: string, init?: RequestInit, timeoutMs = 2500): Promise<T> {
+  private async fetchJson<T>(path: string, init?: RequestInit, timeoutMs = 8000): Promise<T> {
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -120,7 +124,11 @@ export class RoasdClient {
   public async getPairingQr(): Promise<PairingQrPayload | null> {
     if (this.mode !== 'live') return null;
     try {
-      return await this.fetchJson<PairingQrPayload>('/api/pairing/qr');
+      const raw = await this.fetchJson<PairingQrPayload | { payload: PairingQrPayload }>('/api/pairing/qr');
+      if (raw && typeof raw === 'object' && 'payload' in raw && raw.payload) {
+        return raw.payload;
+      }
+      return raw as PairingQrPayload;
     } catch {
       return null;
     }
@@ -141,7 +149,7 @@ export class RoasdClient {
           method: 'POST',
           body: JSON.stringify({ action, params }),
         },
-        4000,
+        8000,
       );
       return { ok: true, data };
     } catch (err) {

@@ -41,7 +41,6 @@ fun AutomationScreen(
     val context = LocalContext.current
     val manager = remember(context, bridge) { AutomationTriggersManager(context, bridge) }
     val state by manager.state.collectAsState()
-    val incoming by bridge.incomingEvents.collectAsState()
 
     val phonePermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
@@ -49,10 +48,11 @@ fun AutomationScreen(
         runCatching { manager.startWatching() }
     }
 
-    LaunchedEffect(incoming) {
-        val env = incoming ?: return@LaunchedEffect
-        if (env.moduleId == FeatureModuleIds.M19_AUTOMATION_ENGINE) {
-            runCatching { manager.handleIncomingEnvelope(env.type, env.dataAsJsonObject()) }
+    LaunchedEffect(bridge) {
+        bridge.incomingEvents.collect { env ->
+            if (env.moduleId == FeatureModuleIds.M19_AUTOMATION_ENGINE) {
+                runCatching { manager.handleIncomingEnvelope(env.type, env.dataAsJsonObject()) }
+            }
         }
     }
 
@@ -141,9 +141,15 @@ fun AutomationScreen(
 }
 
 private fun friendlyRuleHint(trigger: String): String = when {
-    trigger.contains("call_started", ignoreCase = true) -> "Telefon çaldığında bilgisayar sesi kısılır"
-    trigger.contains("call_ended", ignoreCase = true) -> "Görüşme bitince ses geri açılır"
-    trigger.contains("fullscreen", ignoreCase = true) -> "Bilgisayarda tam ekranda telefon sessize alınır"
-    trigger.contains("connected", ignoreCase = true) -> "Bilgisayara bağlanınca otomatik çalışır"
+    trigger.equals("incoming_call", ignoreCase = true) ||
+        trigger.contains("call_started", ignoreCase = true) -> "Telefon çaldığında bilgisayar sesi kısılır"
+    trigger.equals("call_ended", ignoreCase = true) ||
+        trigger.contains("call_ended", ignoreCase = true) -> "Görüşme bitince ses geri açılır"
+    trigger.equals("fullscreen_entered", ignoreCase = true) -> "Bilgisayarda tam ekranda telefon sessize alınır"
+    trigger.equals("fullscreen_exited", ignoreCase = true) -> "Tam ekrandan çıkınca sessiz mod kapanır"
+    trigger.equals("device_connected", ignoreCase = true) -> "Bilgisayara bağlanınca otomatik çalışır"
+    trigger.equals("device_disconnected", ignoreCase = true) -> "Bağlantı kesilince otomatik çalışır"
+    trigger.equals("wifi_home_connected", ignoreCase = true) -> "Ev ağına bağlanınca otomatik çalışır"
+    trigger.equals("battery_below_20", ignoreCase = true) -> "Pil %20 altına düşünce otomatik çalışır"
     else -> "Olay gerçekleştiğinde otomatik uygulanır"
 }

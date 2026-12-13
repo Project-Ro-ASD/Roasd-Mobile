@@ -1,13 +1,15 @@
-//! Module 07: S24 FE Virtual Webcam -> Fedora `v4l2loopback` (`/dev/video10`).
+//! Module 07: S24 FE Virtual Webcam -> Fedora `v4l2loopback` (`/dev/video10`) & Live Preview.
 //!
-//! Receives MJPEG or H.264 video packets on UDP port 47895 (`ports::WEBCAM_STREAM_UDP`) from
-//! Samsung Galaxy S24 FE Camera2/CameraX and feeds them into a Fedora `v4l2loopback` virtual
-//! video device compatible with PipeWire, OBS, Chrome, and Firefox WebRTC. Supports lens switching
-//! (`back_wide`, `back_ultrawide`, `front`) and torch toggling.
+//! Receives fragmented `RWC1` MJPEG frames (or raw JPEG packets) on UDP port 47895
+//! (`ports::WEBCAM_STREAM_UDP`) from Samsung Galaxy S24 FE Camera2, reassembles complete JPEG
+//! frames, caches the latest frame for `GET /api/v1/webcam/frame.jpg` via [`latest_webcam_jpeg`],
+//! and pipes frames into Fedora `v4l2loopback` (`ffmpeg`) when `/dev/video10` exists or into a
+//! live `ffplay` preview window otherwise.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, RwLock as StdRwLock};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -18,15 +20,136 @@ use roasd_proto::{
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::net::UdpSocket;
-use tokio::process::{Child, Command};
+use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{watch, Mutex, RwLock};
 use tokio::task::JoinHandle;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::m06_screen_mirror::command_in_path;
 
 /// Default Fedora `v4l2loopback` device node.
 pub const DEFAULT_V4L2_DEVICE: &str = "/dev/video10";
+/// Magic prefix for Android's fragmented webcam UDP packets (`VirtualWebcamService.kt`).
+pub const RWC1_MAGIC: &[u8; 4] = b"RWC1";
+/// Length of the `RWC1` packet header: 4B magic + 4B seq + 2B chunk_idx + 2B total_chunks.
+pub const RWC1_HEADER_LEN: usize = 12;
+const MAX_CHUNKS_PER_FRAME: usize = 512;
+const MAX_IN_FLIGHT_FRAMES: usize = 8;
+
+static LATEST_WEBCAM_JPEG: OnceLock<StdRwLock<Option<Vec<u8>>>> = OnceLock::new();
+
+fn jpeg_slot() -> &'static StdRwLock<Option<Vec<u8>>> {
+    LATEST_WEBCAM_JPEG.get_or_init(|| StdRwLock::new(None))
+}
+
+/// Returns the most recently reassembled webcam JPEG frame for HTTP/UI preview endpoints.
+pub fn latest_webcam_jpeg() -> Option<Vec<u8>> {
+    jpeg_slot().read().ok()?.clone()
+}
+
+fn store_latest_webcam_jpeg(frame: Vec<u8>) {
+    if let Ok(mut guard) = jpeg_slot().write() {
+        *guard = Some(frame);
+    }
+}
+
+fn clear_latest_webcam_jpeg() {
+    if let Ok(mut guard) = jpeg_slot().write() {
+        *guard = None;
+    }
+}
+
+/// Reassembles fragmented `RWC1` UDP packets (and passes through raw `0xFF 0xD8` JPEGs).
+#[derive(Debug, Default)]
+pub struct Rwc1Reassembler {
+    in_flight: BTreeMap<u32, InFlightFrame>,
+    last_completed_seq: Option<u32>,
+}
+
+#[derive(Debug)]
+struct InFlightFrame {
+    total_chunks: usize,
+    received: usize,
+    chunks: Vec<Option<Vec<u8>>>,
+}
+
+impl Rwc1Reassembler {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feed a single UDP datagram; returns `Some(jpeg_bytes)` when a complete JPEG frame is ready.
+    pub fn push_packet(&mut self, packet: &[u8]) -> Option<Vec<u8>> {
+        if packet.len() >= RWC1_HEADER_LEN && &packet[..4] == RWC1_MAGIC {
+            let seq = u32::from_be_bytes([packet[4], packet[5], packet[6], packet[7]]);
+            let chunk_idx = u16::from_be_bytes([packet[8], packet[9]]) as usize;
+            let total_chunks = u16::from_be_bytes([packet[10], packet[11]]) as usize;
+            let payload = &packet[RWC1_HEADER_LEN..];
+
+            if total_chunks == 0 || total_chunks > MAX_CHUNKS_PER_FRAME || chunk_idx >= total_chunks
+            {
+                return None;
+            }
+            if let Some(done_seq) = self.last_completed_seq {
+                if seq <= done_seq && done_seq.wrapping_sub(seq) < 10_000 {
+                    return None;
+                }
+            }
+            if total_chunks == 1 {
+                self.last_completed_seq = Some(seq);
+                self.in_flight.retain(|&k, _| k > seq);
+                return Some(payload.to_vec());
+            }
+
+            let entry = self.in_flight.entry(seq).or_insert_with(|| InFlightFrame {
+                total_chunks,
+                received: 0,
+                chunks: vec![None; total_chunks],
+            });
+            if entry.total_chunks != total_chunks {
+                *entry = InFlightFrame {
+                    total_chunks,
+                    received: 0,
+                    chunks: vec![None; total_chunks],
+                };
+            }
+            if entry.chunks[chunk_idx].is_none() {
+                entry.chunks[chunk_idx] = Some(payload.to_vec());
+                entry.received += 1;
+            }
+
+            let complete = entry.received == entry.total_chunks;
+            if complete {
+                let done = self.in_flight.remove(&seq)?;
+                self.last_completed_seq = Some(seq);
+                self.in_flight.retain(|&k, _| k > seq);
+                let total_len: usize = done
+                    .chunks
+                    .iter()
+                    .map(|c| c.as_ref().map_or(0, Vec::len))
+                    .sum();
+                let mut frame = Vec::with_capacity(total_len);
+                for chunk in done.chunks.into_iter().flatten() {
+                    frame.extend_from_slice(&chunk);
+                }
+                return Some(frame);
+            }
+
+            while self.in_flight.len() > MAX_IN_FLIGHT_FRAMES {
+                if let Some(&oldest) = self.in_flight.keys().next() {
+                    self.in_flight.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            None
+        } else if packet.len() >= 2 && packet[0] == 0xFF && packet[1] == 0xD8 {
+            Some(packet.to_vec())
+        } else {
+            None
+        }
+    }
+}
 
 /// Supported Samsung Galaxy S24 FE camera lenses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +212,7 @@ pub struct V4l2Diagnostics {
     pub device_exists: bool,
     pub kernel_module_loaded: bool,
     pub ffmpeg_available: bool,
+    pub ffplay_available: bool,
     pub pipewire_available: bool,
     pub modprobe_command: String,
 }
@@ -100,6 +224,7 @@ struct WebcamMetrics {
     bytes_received: u64,
     active_peer: Option<String>,
     v4l2_pipe_active: bool,
+    ffplay_preview_active: bool,
     started_at: Option<DateTime<Utc>>,
     last_frame_at: Option<DateTime<Utc>>,
 }
@@ -152,7 +277,7 @@ impl VirtualWebcamModule {
         }
     }
 
-    /// Inspect Fedora `/proc/modules`, `/dev/videoN`, `ffmpeg`, and PipeWire availability.
+    /// Inspect Fedora `/proc/modules`, `/dev/videoN`, `ffmpeg`, `ffplay`, and PipeWire availability.
     pub fn probe_v4l2_loopback(device_path: &str) -> V4l2Diagnostics {
         let video_nr = device_path
             .strip_prefix("/dev/video")
@@ -169,6 +294,7 @@ impl VirtualWebcamModule {
 
         let device_exists = Path::new(device_path).exists();
         let ffmpeg_available = command_in_path("ffmpeg");
+        let ffplay_available = command_in_path("ffplay");
         let pipewire_available = command_in_path("pw-cli") || command_in_path("wpctl");
 
         let modprobe_command = format!(
@@ -180,25 +306,50 @@ impl VirtualWebcamModule {
             device_exists,
             kernel_module_loaded,
             ffmpeg_available,
+            ffplay_available,
             pipewire_available,
             modprobe_command,
         }
     }
 
-    /// Detect whether a UDP packet begins or ends a JPEG frame or carries an Annex-B H.264 NAL.
-    fn is_frame_boundary(packet: &[u8]) -> bool {
-        if packet.len() >= 2 {
-            // JPEG EOI marker (0xFF 0xD9) at the tail of packet
-            let tail = &packet[packet.len() - 2..];
-            if tail == [0xFF, 0xD9] {
-                return true;
+    fn spawn_ffplay_preview() -> (Option<Child>, Option<ChildStdin>) {
+        if !command_in_path("ffplay") {
+            return (None, None);
+        }
+        match Command::new("ffplay")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-fflags",
+                "nobuffer",
+                "-flags",
+                "low_delay",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "mjpeg",
+                "-window_title",
+                "Roasd Kamera",
+                "-i",
+                "pipe:0",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+        {
+            Ok(mut child) => {
+                let stdin = child.stdin.take();
+                info!(pid = ?child.id(), "M07 spawned live ffplay camera preview window");
+                (Some(child), stdin)
             }
-            // JPEG SOI marker (0xFF 0xD8) for single-packet frames
-            if packet[0] == 0xFF && packet[1] == 0xD8 {
-                return true;
+            Err(err) => {
+                warn!(error = %err, "M07 failed to spawn ffplay camera preview");
+                (None, None)
             }
         }
-        packet.len() >= 4 && packet[0] == 0x00 && packet[1] == 0x00 && packet[2] == 0x00 && packet[3] == 0x01
     }
 
     async fn stop_stream_internal(&self) {
@@ -214,9 +365,13 @@ impl VirtualWebcamModule {
             let _ = child.kill().await;
             let _ = child.wait().await;
         }
+        drop(rt);
+
+        clear_latest_webcam_jpeg();
 
         let mut st = self.state.write().await;
         st.metrics.v4l2_pipe_active = false;
+        st.metrics.ffplay_preview_active = false;
         st.metrics.active_peer = None;
         if st.lifecycle == ModuleState::Active || st.lifecycle == ModuleState::Degraded {
             st.lifecycle = ModuleState::Ready;
@@ -249,6 +404,8 @@ impl VirtualWebcamModule {
                     "-loglevel",
                     "error",
                     "-f",
+                    "image2pipe",
+                    "-vcodec",
                     "mjpeg",
                     "-framerate",
                     &fps_str,
@@ -275,25 +432,30 @@ impl VirtualWebcamModule {
                     info!(device = %cfg.device_path, "M07 ffmpeg -> v4l2loopback sink attached");
                 }
                 Err(err) => {
-                    warn!(error = %err, "M07 failed to spawn ffmpeg sink; running UDP ingest only");
+                    warn!(error = %err, "M07 failed to spawn ffmpeg sink; running live preview/HTTP ingest");
                 }
             }
         } else {
-            warn!(
+            info!(
                 device = %cfg.device_path,
                 device_exists = diagnostics.device_exists,
-                kernel_module_loaded = diagnostics.kernel_module_loaded,
-                hint = %diagnostics.modprobe_command,
-                "M07 v4l2loopback device or ffmpeg unavailable; running UDP ingest in degraded mode"
+                ffplay_available = diagnostics.ffplay_available,
+                "M07 v4l2loopback unavailable; using HTTP frame cache + live ffplay preview"
             );
         }
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let state_ref = Arc::clone(&self.state);
+        let allow_ffplay_fallback = !v4l2_pipe_active && diagnostics.ffplay_available;
 
         let receiver_task = tokio::spawn(async move {
             let mut buf = vec![0u8; 65_535];
-            let mut pipe = ffmpeg_stdin;
+            let mut v4l2_pipe = ffmpeg_stdin;
+            let mut ffplay_child: Option<Child> = None;
+            let mut ffplay_pipe: Option<ChildStdin> = None;
+            let mut ffplay_spawn_attempted = false;
+            let mut reassembler = Rwc1Reassembler::new();
+
             info!(%bind_addr, "M07 virtual webcam UDP receiver started");
             loop {
                 tokio::select! {
@@ -306,22 +468,47 @@ impl VirtualWebcamModule {
                         match recv {
                             Ok((n, peer)) if n > 0 => {
                                 let packet = &buf[..n];
-                                if let Some(ref mut stdin) = pipe {
-                                    if let Err(err) = stdin.write_all(packet).await {
-                                        warn!(error = %err, "M07 v4l2 ffmpeg pipe closed");
-                                        pipe = None;
-                                        let mut st = state_ref.write().await;
-                                        st.metrics.v4l2_pipe_active = false;
-                                        st.lifecycle = ModuleState::Degraded;
+                                let complete_frame = reassembler.push_packet(packet);
+
+                                if let Some(jpeg) = complete_frame {
+                                    store_latest_webcam_jpeg(jpeg.clone());
+
+                                    if let Some(ref mut stdin) = v4l2_pipe {
+                                        if let Err(err) = stdin.write_all(&jpeg).await {
+                                            warn!(error = %err, "M07 v4l2 ffmpeg pipe closed");
+                                            v4l2_pipe = None;
+                                            state_ref.write().await.metrics.v4l2_pipe_active = false;
+                                        }
+                                    } else if allow_ffplay_fallback {
+                                        if !ffplay_spawn_attempted {
+                                            ffplay_spawn_attempted = true;
+                                            let (child, pipe) = Self::spawn_ffplay_preview();
+                                            ffplay_child = child;
+                                            ffplay_pipe = pipe;
+                                            state_ref.write().await.metrics.ffplay_preview_active =
+                                                ffplay_pipe.is_some();
+                                        }
+                                        if let Some(ref mut stdin) = ffplay_pipe {
+                                            if let Err(err) = stdin.write_all(&jpeg).await {
+                                                debug!(error = %err, "M07 ffplay preview closed");
+                                                ffplay_pipe = None;
+                                                state_ref.write().await.metrics.ffplay_preview_active = false;
+                                            }
+                                        }
                                     }
+
+                                    let mut st = state_ref.write().await;
+                                    st.metrics.packets_received += 1;
+                                    st.metrics.bytes_received += n as u64;
+                                    st.metrics.frames_written += 1;
+                                    st.metrics.active_peer = Some(peer.to_string());
+                                    st.metrics.last_frame_at = Some(Utc::now());
+                                } else {
+                                    let mut st = state_ref.write().await;
+                                    st.metrics.packets_received += 1;
+                                    st.metrics.bytes_received += n as u64;
+                                    st.metrics.active_peer = Some(peer.to_string());
                                 }
-                                let frame_tick = u64::from(Self::is_frame_boundary(packet));
-                                let mut st = state_ref.write().await;
-                                st.metrics.packets_received += 1;
-                                st.metrics.bytes_received += n as u64;
-                                st.metrics.frames_written += frame_tick;
-                                st.metrics.active_peer = Some(peer.to_string());
-                                st.metrics.last_frame_at = Some(Utc::now());
                             }
                             Ok(_) => {}
                             Err(err) => {
@@ -331,6 +518,11 @@ impl VirtualWebcamModule {
                         }
                     }
                 }
+            }
+            drop(ffplay_pipe);
+            if let Some(mut child) = ffplay_child {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
             }
             info!("M07 virtual webcam UDP receiver stopped");
         });
@@ -346,7 +538,7 @@ impl VirtualWebcamModule {
             let mut st = self.state.write().await;
             st.config = cfg;
             st.diagnostics = diagnostics.clone();
-            st.lifecycle = if v4l2_pipe_active {
+            st.lifecycle = if v4l2_pipe_active || diagnostics.ffplay_available {
                 ModuleState::Active
             } else {
                 ModuleState::Degraded
@@ -355,11 +547,12 @@ impl VirtualWebcamModule {
                 None
             } else {
                 Some(format!(
-                    "v4l2loopback unavailable; run: {}",
+                    "v4l2loopback yok; canlı önizleme açık (sanal kamera için: {})",
                     diagnostics.modprobe_command
                 ))
             };
             st.metrics.v4l2_pipe_active = v4l2_pipe_active;
+            st.metrics.ffplay_preview_active = false;
             st.metrics.started_at = Some(Utc::now());
             st.metrics.packets_received = 0;
             st.metrics.frames_written = 0;
@@ -435,9 +628,15 @@ impl RoasdModule for VirtualWebcamModule {
                 fps,
                 udp_port,
             } => {
-                let mut cfg = self.state.read().await.config.clone();
+                let (mut cfg, lifecycle) = {
+                    let st = self.state.read().await;
+                    (st.config.clone(), st.lifecycle)
+                };
+                let current_port = cfg.udp_port;
                 if !lens.trim().is_empty() {
-                    cfg.lens = WebcamLens::parse(lens)?;
+                    if let Ok(parsed) = WebcamLens::parse(lens) {
+                        cfg.lens = parsed;
+                    }
                 }
                 if *width > 0 {
                     cfg.width = (*width).clamp(320, 3840);
@@ -452,17 +651,29 @@ impl RoasdModule for VirtualWebcamModule {
                     cfg.udp_port = *udp_port;
                 }
 
+                // Never echo WebcamControl back to Android (avoids infinite start/lens/torch loop).
                 match action.as_str() {
                     "start" => {
-                        self.start_stream_internal(cfg.clone(), Some(ctx)).await?;
-                        Ok(Some(Self::build_control_envelope(ctx, "start", &cfg)))
+                        let already_running = matches!(
+                            lifecycle,
+                            ModuleState::Active | ModuleState::Degraded
+                        ) && current_port == cfg.udp_port;
+                        if already_running {
+                            self.state.write().await.config = cfg;
+                        } else {
+                            self.start_stream_internal(cfg, Some(ctx)).await?;
+                        }
+                        let _ = ctx
+                            .event_tx
+                            .send(DaemonEvent::ModuleStatusUpdated(self.status().await));
+                        Ok(None)
                     }
                     "stop" => {
                         self.stop_stream_internal().await;
                         let _ = ctx
                             .event_tx
                             .send(DaemonEvent::ModuleStatusUpdated(self.status().await));
-                        Ok(Some(Self::build_control_envelope(ctx, "stop", &cfg)))
+                        Ok(None)
                     }
                     "switch_lens" => {
                         {
@@ -472,7 +683,7 @@ impl RoasdModule for VirtualWebcamModule {
                         let _ = ctx
                             .event_tx
                             .send(DaemonEvent::ModuleStatusUpdated(self.status().await));
-                        Ok(Some(Self::build_control_envelope(ctx, "switch_lens", &cfg)))
+                        Ok(None)
                     }
                     "torch" => {
                         {
@@ -482,11 +693,12 @@ impl RoasdModule for VirtualWebcamModule {
                         let _ = ctx
                             .event_tx
                             .send(DaemonEvent::ModuleStatusUpdated(self.status().await));
-                        Ok(Some(Self::build_control_envelope(ctx, "torch", &cfg)))
+                        Ok(None)
                     }
-                    other => Err(ProtoError::Module(format!(
-                        "unsupported webcam action: {other}"
-                    ))),
+                    other => {
+                        debug!(action = other, "M07 ignoring unknown webcam action from phone");
+                        Ok(None)
+                    }
                 }
             }
             _ => Err(ProtoError::UnsupportedPayload(self.id())),
@@ -501,16 +713,27 @@ impl RoasdModule for VirtualWebcamModule {
             WebcamLens::Front => "Ön kamera",
         };
         let summary = match st.lifecycle {
-            ModuleState::Active => format!(
-                "Yayın açık • {} ({}x{} {} fps)",
-                lens_label, st.config.width, st.config.height, st.config.fps
-            ),
+            ModuleState::Active => {
+                if st.metrics.v4l2_pipe_active {
+                    format!(
+                        "Sanal kamera açık • {} ({}x{} {} fps)",
+                        lens_label, st.config.width, st.config.height, st.config.fps
+                    )
+                } else {
+                    format!(
+                        "Canlı kamera önizleme • {} ({}x{} {} fps)",
+                        lens_label, st.config.width, st.config.height, st.config.fps
+                    )
+                }
+            }
             ModuleState::Degraded => "Sanal kamera sürücüsü hazır değil".to_string(),
-            ModuleState::Ready => if st.diagnostics.device_exists {
-                "Telefon kamerası hazır".to_string()
-            } else {
-                "Sanal kamera sürücüsü bekleniyor".to_string()
-            },
+            ModuleState::Ready => {
+                if st.diagnostics.device_exists {
+                    "Telefon kamerası hazır".to_string()
+                } else {
+                    "Canlı önizleme hazır (v4l2loopback isteğe bağlı)".to_string()
+                }
+            }
             ModuleState::Inactive => "Kapalı".to_string(),
             ModuleState::Error => st
                 .last_error
@@ -529,6 +752,7 @@ impl RoasdModule for VirtualWebcamModule {
                 "config": st.config,
                 "diagnostics": st.diagnostics,
                 "metrics": st.metrics,
+                "has_live_frame": latest_webcam_jpeg().is_some(),
             }),
         }
     }
@@ -599,7 +823,10 @@ impl RoasdModule for VirtualWebcamModule {
                 Ok(serde_json::json!({ "ok": true, "lens": lens.as_str() }))
             }
             "toggle_torch" | "torch" => {
-                let explicit = params.get("enabled").and_then(|v| v.as_bool());
+                let explicit = params
+                    .get("enabled")
+                    .or_else(|| params.get("torch"))
+                    .and_then(|v| v.as_bool());
                 let cfg = {
                     let mut st = self.state.write().await;
                     st.config.torch_enabled = explicit.unwrap_or(!st.config.torch_enabled);
@@ -647,5 +874,30 @@ mod tests {
         let diag = VirtualWebcamModule::probe_v4l2_loopback("/dev/video10");
         assert!(diag.modprobe_command.contains("video_nr=10"));
         assert!(diag.modprobe_command.contains("exclusive_caps=1"));
+    }
+
+    #[test]
+    fn rwc1_reassembler_reconstructs_multi_chunk_and_raw_jpeg() {
+        let mut r = Rwc1Reassembler::new();
+        let make_pkt = |seq: u32, idx: u16, total: u16, body: &[u8]| {
+            let mut v = Vec::with_capacity(12 + body.len());
+            v.extend_from_slice(b"RWC1");
+            v.extend_from_slice(&seq.to_be_bytes());
+            v.extend_from_slice(&idx.to_be_bytes());
+            v.extend_from_slice(&total.to_be_bytes());
+            v.extend_from_slice(body);
+            v
+        };
+        assert!(r.push_packet(&make_pkt(7, 1, 2, b"WORLD\xff\xd9")).is_none());
+        let frame = r
+            .push_packet(&make_pkt(7, 0, 2, b"\xff\xd8HELLO"))
+            .expect("complete JPEG frame");
+        assert_eq!(frame, b"\xff\xd8HELLOWORLD\xff\xd9");
+
+        // Raw JPEG passthrough
+        let raw = r
+            .push_packet(b"\xff\xd8RAW\xff\xd9")
+            .expect("raw JPEG passthrough");
+        assert_eq!(raw, b"\xff\xd8RAW\xff\xd9");
     }
 }

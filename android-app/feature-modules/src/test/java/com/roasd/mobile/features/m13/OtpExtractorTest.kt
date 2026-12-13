@@ -98,4 +98,17 @@ class OtpExtractorTest {
         assertEquals("com.discord", parsed.getString("source_package"))
         assertEquals(60, parsed.getInt("ttl_seconds"))
     }
+
+    @Test
+    fun recordOtpStoresInRecentOtps() {
+        OtpExtractor.clearHistory()
+        val recorded = OtpExtractor.recordOtp(
+            code = "123456",
+            issuer = "GitHub",
+            sourcePackage = "com.github.android",
+        )
+        assertEquals("123456", recorded.code)
+        assertEquals(1, OtpExtractor.recentOtps.value.size)
+        assertEquals("123456", OtpExtractor.recentOtps.value.first().code)
+    }
 }

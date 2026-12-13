@@ -269,9 +269,8 @@ pub async fn run_firewalld_check() -> FirewalldStatus {
                 }
             }
         }
-        // Even if /etc/firewalld/zones is root-only (0750), the installed service XML indicates
-        // `fedora-setup.sh` configured firewalld; report `roasd` only when readable or confirmed.
-        if zone_has_roasd || Path::new("/etc/firewalld/services/roasd.xml").exists() {
+        // Report `roasd` only when an active zone XML actually enables the service.
+        if zone_has_roasd {
             services_output.push_str("roasd");
         }
     }
@@ -820,7 +819,22 @@ impl SecurityDiagnosticsModule {
 
     /// Runs live Fedora `firewalld` diagnostics and combines them with active M01 link telemetry.
     pub async fn run_diagnostics(&self) -> DiagnosticsSnapshot {
-        let firewalld = run_firewalld_check().await;
+        self.run_diagnostics_with_options(true).await
+    }
+
+    /// Returns cached `firewalld` diagnostics combined with live M01 link telemetry unless `force` is true.
+    pub async fn run_diagnostics_with_options(&self, force: bool) -> DiagnosticsSnapshot {
+        let cached_fw = if !force {
+            self.state.read().await.last_firewalld.clone()
+        } else {
+            None
+        };
+
+        let firewalld = match cached_fw {
+            Some(fw) => fw,
+            None => run_firewalld_check().await,
+        };
+
         let telemetry = if let Some(ref transport) = self.transport {
             let (active_transport, metrics) = transport.link_snapshot().await;
             LinkTelemetrySnapshot {
@@ -1071,7 +1085,11 @@ impl RoasdModule for SecurityDiagnosticsModule {
                 Ok(serde_json::to_value(signed)?)
             }
             "diagnostics" | "check_firewalld" => {
-                let diag = self.run_diagnostics().await;
+                let force = params
+                    .get("force")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let diag = self.run_diagnostics_with_options(force).await;
                 let env = Envelope::new(
                     ModuleId::M20SecurityDiagnostics,
                     ctx.local_device.device_id.clone(),

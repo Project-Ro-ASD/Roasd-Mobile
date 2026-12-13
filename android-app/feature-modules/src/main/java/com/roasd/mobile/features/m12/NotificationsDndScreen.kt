@@ -27,7 +27,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.roasd.mobile.features.bridge.FeatureBridge
-import com.roasd.mobile.features.bridge.FeatureModuleIds
 import com.roasd.mobile.features.m13.OtpExtractor
 import com.roasd.mobile.features.ui.CleanActionButton
 import com.roasd.mobile.features.ui.CleanCard
@@ -44,7 +43,6 @@ fun NotificationsDndScreen(
     val autoOtp by RoasdNotificationBridge.autoOtpCapture.collectAsState()
     val notifications by RoasdNotificationBridge.notifications.collectAsState()
     val recentOtps by OtpExtractor.recentOtps.collectAsState()
-    val incoming by bridge.incomingEvents.collectAsState()
 
     var hasPolicyAccess by remember { mutableStateOf(RoasdNotificationBridge.hasDndPolicyAccess(context)) }
     var replyDrafts by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
@@ -58,15 +56,6 @@ fun NotificationsDndScreen(
     LaunchedEffect(Unit) {
         runCatching { RoasdNotificationBridge.refreshDndState(context) }
         hasPolicyAccess = RoasdNotificationBridge.hasDndPolicyAccess(context)
-    }
-
-    LaunchedEffect(incoming) {
-        val env = incoming ?: return@LaunchedEffect
-        if (env.moduleId == FeatureModuleIds.M12_SMART_NOTIFICATIONS) {
-            runCatching {
-                RoasdNotificationBridge.handleIncomingEnvelope(context, env.type, env.dataAsJsonObject())
-            }
-        }
     }
 
     Column(

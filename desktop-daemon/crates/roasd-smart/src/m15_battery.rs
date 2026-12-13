@@ -200,6 +200,7 @@ struct BatteryState {
     enabled: bool,
     running: bool,
     config: BatteryAlertConfig,
+    charge_limit_overridden_by_desktop: bool,
     flags: AlertFlags,
     phone: Option<BatterySnapshot>,
     laptop: Option<BatterySnapshot>,
@@ -213,6 +214,7 @@ impl Default for BatteryState {
             enabled: true,
             running: false,
             config: BatteryAlertConfig::default(),
+            charge_limit_overridden_by_desktop: false,
             flags: AlertFlags::default(),
             phone: None,
             laptop: None,
@@ -462,6 +464,12 @@ impl RoasdModule for BatteryThermalModule {
                                     title: alert.title.clone(),
                                     message: alert.message.clone(),
                                 });
+                                let urgency = match alert.severity.as_str() {
+                                    "critical" => "critical",
+                                    "warning" => "normal",
+                                    _ => "low",
+                                };
+                                desktop_notify(urgency, &alert.title, &alert.message).await;
                             }
 
                             let env = Envelope::new(
@@ -529,20 +537,31 @@ impl RoasdModule for BatteryThermalModule {
 
                 let alerts = {
                     let mut st = self.state.write().await;
+                    let mut effective_snapshot = snapshot;
                     if device_role.eq_ignore_ascii_case("phone") {
-                        st.phone = Some(snapshot.clone());
+                        // Never let phone's periodic 80% snapshot override an explicit desktop setting.
+                        if st.charge_limit_overridden_by_desktop {
+                            effective_snapshot.charge_limit_percent =
+                                Some(st.config.phone_charge_limit_percent);
+                        } else if let Some(limit) = effective_snapshot.charge_limit_percent {
+                            st.config.phone_charge_limit_percent = limit.clamp(50, 100);
+                        }
+                        st.phone = Some(effective_snapshot.clone());
                         if st.phone_history.len() >= HISTORY_LIMIT {
                             st.phone_history.pop_back();
                         }
-                        st.phone_history.push_front(snapshot.clone());
+                        st.phone_history.push_front(effective_snapshot.clone());
                     } else {
-                        st.laptop = Some(snapshot.clone());
+                        st.laptop = Some(effective_snapshot.clone());
                     }
                     let cfg = st.config.clone();
-                    evaluate_battery_alerts(&snapshot, &cfg, &mut st.flags)
+                    evaluate_battery_alerts(&effective_snapshot, &cfg, &mut st.flags)
                 };
 
                 self.dispatch_alerts(alerts, ctx).await;
+                let _ = ctx
+                    .event_tx
+                    .send(DaemonEvent::ModuleStatusUpdated(self.status().await));
                 Ok(None)
             }
             _ => Err(ProtoError::UnsupportedPayload(self.id())),
@@ -596,15 +615,50 @@ impl RoasdModule for BatteryThermalModule {
     ) -> ProtoResult<serde_json::Value> {
         match action {
             "set_charge_limit" => {
-                let limit = params
-                    .get("percent")
-                    .and_then(|v| v.as_u64())
-                    .ok_or_else(|| ProtoError::Module("missing 'percent'".into()))?
-                    .clamp(50, 100) as u8;
-                let mut st = self.state.write().await;
-                st.config.phone_charge_limit_percent = limit;
-                st.flags.phone_charge_guard_fired = false;
-                Ok(json!({ "phone_charge_limit_percent": limit }))
+                let enabled = params.get("enabled").and_then(|v| v.as_bool());
+                let raw_limit = if enabled == Some(false) {
+                    100u64
+                } else {
+                    params
+                        .get("percent")
+                        .or_else(|| params.get("limit_percent"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(80)
+                };
+                let limit = raw_limit.clamp(50, 100) as u8;
+                let phone_snap = {
+                    let mut st = self.state.write().await;
+                    st.config.phone_charge_limit_percent = limit;
+                    st.charge_limit_overridden_by_desktop = true;
+                    st.flags.phone_charge_guard_fired = false;
+                    if let Some(ref mut p) = st.phone {
+                        p.charge_limit_percent = Some(limit);
+                    }
+                    st.phone.clone()
+                };
+                // Sync updated charge limit back to phone.
+                let env = Envelope::new(
+                    self.id(),
+                    ctx.local_device.device_id.clone(),
+                    Payload::BatteryTelemetry {
+                        device_role: "phone".into(),
+                        percent: phone_snap.as_ref().map(|p| p.percent).unwrap_or(0),
+                        charging: phone_snap.as_ref().map(|p| p.charging).unwrap_or(false),
+                        current_ma: phone_snap.as_ref().map(|p| p.current_ma).unwrap_or(0),
+                        voltage_mv: phone_snap.as_ref().map(|p| p.voltage_mv).unwrap_or(0),
+                        temperature_c: phone_snap.as_ref().map(|p| p.temperature_c).unwrap_or(0.0),
+                        charge_limit_percent: Some(limit),
+                    },
+                );
+                let _ = ctx.outbound_tx.send(env);
+                let _ = ctx
+                    .event_tx
+                    .send(DaemonEvent::ModuleStatusUpdated(self.status().await));
+                Ok(json!({
+                    "ok": true,
+                    "phone_charge_limit_percent": limit,
+                    "enabled": enabled.unwrap_or(limit < 100),
+                }))
             }
             "set_thermal_threshold" => {
                 let temp = params

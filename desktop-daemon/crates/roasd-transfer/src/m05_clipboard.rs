@@ -535,6 +535,7 @@ impl RoasdModule for SmartClipboardModule {
                 }
                 let content_hash = compute_content_hash(&raw_bytes);
                 let preview = build_preview(mime_type, text.as_deref(), raw_bytes.len());
+                let notif_preview = preview.clone();
 
                 let entry = ClipboardHistoryEntry {
                     entry_id: *entry_id,
@@ -566,6 +567,10 @@ impl RoasdModule for SmartClipboardModule {
                     }
                 }
 
+                if !notif_preview.is_empty() {
+                    crate::spawn_notify("Ortak Pano", &notif_preview);
+                }
+
                 let _ = ctx
                     .event_tx
                     .send(DaemonEvent::ModuleStatusUpdated(self.status().await));
@@ -577,26 +582,7 @@ impl RoasdModule for SmartClipboardModule {
 
     async fn status(&self) -> ModuleStatus {
         let guard = self.inner.read().await;
-        ModuleStatus {
-            id: self.id(),
-            number: self.id().number(),
-            title: self.id().title().to_string(),
-            state: guard.state,
-            enabled: guard.enabled,
-            summary: format!(
-                "{} öğe geçmişte • {} hassas içerik korundu",
-                guard.history.len(),
-                guard.blocked_count
-            ),
-            metrics: json!({
-                "backend": guard.backend,
-                "history_count": guard.history.len(),
-                "history_capacity": MAX_HISTORY_ENTRIES,
-                "privacy_filter_enabled": guard.filter.enabled,
-                "synced_count": guard.synced_count,
-                "blocked_count": guard.blocked_count,
-            }),
-        }
+        build_clipboard_status(&guard)
     }
 
     async fn handle_ui_action(
@@ -748,6 +734,30 @@ impl RoasdModule for SmartClipboardModule {
     }
 }
 
+fn build_clipboard_status(guard: &ClipboardInner) -> ModuleStatus {
+    let id = ModuleId::M05SmartClipboard;
+    ModuleStatus {
+        id,
+        number: id.number(),
+        title: id.title().to_string(),
+        state: guard.state,
+        enabled: guard.enabled,
+        summary: format!(
+            "{} öğe geçmişte • {} hassas içerik korundu",
+            guard.history.len(),
+            guard.blocked_count
+        ),
+        metrics: json!({
+            "backend": guard.backend,
+            "history_count": guard.history.len(),
+            "history_capacity": MAX_HISTORY_ENTRIES,
+            "privacy_filter_enabled": guard.filter.enabled,
+            "synced_count": guard.synced_count,
+            "blocked_count": guard.blocked_count,
+        }),
+    }
+}
+
 pub fn push_ring_entry(history: &mut VecDeque<ClipboardHistoryEntry>, entry: ClipboardHistoryEntry) {
     // Deduplicate identical consecutive non-sensitive content.
     if !entry.sensitive {
@@ -838,29 +848,35 @@ async fn clipboard_poll_loop(
         match decision {
             PrivacyDecision::Block { reason } => {
                 debug!(reason = %reason, "Local clipboard item blocked by privacy filter");
-                let mut guard = inner.write().await;
-                guard.last_synced_hash = Some(hash);
-                guard.blocked_count += 1;
-                push_ring_entry(
-                    &mut guard.history,
-                    ClipboardHistoryEntry {
-                        entry_id,
-                        mime_type: mime,
-                        text: None,
-                        image_b64: None,
-                        preview: "•••••••• (blocked local secret)".to_string(),
-                        source_device: ctx.local_device.device_id.clone(),
-                        source_app: None,
-                        sensitive: true,
-                        blocked_reason: Some(reason),
-                        content_hash: compute_content_hash(entry_id.as_bytes()),
-                        created_at: now,
-                    },
-                );
+                let status = {
+                    let mut guard = inner.write().await;
+                    guard.last_synced_hash = Some(hash);
+                    guard.blocked_count += 1;
+                    push_ring_entry(
+                        &mut guard.history,
+                        ClipboardHistoryEntry {
+                            entry_id,
+                            mime_type: mime,
+                            text: None,
+                            image_b64: None,
+                            preview: "•••••••• (blocked local secret)".to_string(),
+                            source_device: ctx.local_device.device_id.clone(),
+                            source_app: None,
+                            sensitive: true,
+                            blocked_reason: Some(reason),
+                            content_hash: compute_content_hash(entry_id.as_bytes()),
+                            created_at: now,
+                        },
+                    );
+                    build_clipboard_status(&guard)
+                };
+                let _ = ctx
+                    .event_tx
+                    .send(DaemonEvent::ModuleStatusUpdated(status));
             }
             PrivacyDecision::Allow => {
                 let preview = build_preview(&mime, text.as_deref(), bytes.len());
-                {
+                let status = {
                     let mut guard = inner.write().await;
                     guard.last_synced_hash = Some(hash.clone());
                     guard.synced_count += 1;
@@ -880,7 +896,8 @@ async fn clipboard_poll_loop(
                             created_at: now,
                         },
                     );
-                }
+                    build_clipboard_status(&guard)
+                };
 
                 let env = Envelope::new(
                     ModuleId::M05SmartClipboard,
@@ -895,6 +912,9 @@ async fn clipboard_poll_loop(
                     },
                 );
                 let _ = ctx.outbound_tx.send(env);
+                let _ = ctx
+                    .event_tx
+                    .send(DaemonEvent::ModuleStatusUpdated(status));
             }
         }
     }
@@ -989,6 +1009,9 @@ async fn write_system_clipboard(
     mime_type: &str,
     bytes: &[u8],
 ) -> ProtoResult<()> {
+    // IMPORTANT: On Wayland (and X11), `wl-copy` / `xclip` stay alive in the background to serve
+    // clipboard selection requests. Never set `kill_on_drop(true)` and never kill or wait on
+    // exit after closing stdin — otherwise the clipboard is wiped immediately!
     let mut child = match backend {
         ClipboardBackend::Wayland => Command::new("wl-copy")
             .arg("--type")
@@ -996,7 +1019,7 @@ async fn write_system_clipboard(
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .kill_on_drop(true)
+            .kill_on_drop(false)
             .spawn()?,
         ClipboardBackend::X11 => {
             let target = if mime_type.starts_with("text/plain") {
@@ -1009,28 +1032,33 @@ async fn write_system_clipboard(
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .kill_on_drop(true)
+                .kill_on_drop(false)
                 .spawn()?
         }
         ClipboardBackend::Unavailable => return Ok(()),
     };
 
-    let write_fut = async {
+    let write_res = tokio::time::timeout(Duration::from_millis(2000), async {
         if let Some(mut stdin) = child.stdin.take() {
             stdin.write_all(bytes).await?;
+            stdin.flush().await?;
             stdin.shutdown().await?;
+            drop(stdin);
         }
-        let _ = child.wait().await;
         Ok::<(), std::io::Error>(())
-    };
+    })
+    .await;
 
-    match tokio::time::timeout(Duration::from_millis(2000), write_fut).await {
+    // Reap the detached clipboard owner asynchronously whenever another app replaces the selection.
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+    });
+
+    match write_res {
         Ok(Ok(())) => Ok(()),
         Ok(Err(e)) => Err(ProtoError::Io(e)),
         Err(_) => {
-            warn!(?backend, "System clipboard write timed out");
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            warn!(?backend, "Timed out writing bytes to system clipboard stdin");
             Ok(())
         }
     }

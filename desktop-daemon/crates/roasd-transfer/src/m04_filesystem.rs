@@ -355,23 +355,52 @@ impl RoasdModule for LiveFilesystemModule {
             }
             "mount" => {
                 let cmds = self.mount_commands().await;
-                let uri = params
+                let remote_mount = self.inner.read().await.remote_mount.clone();
+                let explicit_raw = params
                     .get("uri")
+                    .or_else(|| params.get("url"))
                     .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| cmds.gvfs_uri.clone());
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+
+                let uri = match explicit_raw {
+                    Some(raw) => {
+                        let token = remote_mount
+                            .as_ref()
+                            .map(|rm| rm.auth_token.as_str())
+                            .filter(|t| !t.is_empty());
+                        build_authenticated_dav_uri(raw, token)
+                    }
+                    None => {
+                        if let Some(ref rm) = remote_mount {
+                            build_authenticated_dav_uri(&rm.webdav_url, Some(&rm.auth_token))
+                        } else {
+                            cmds.gvfs_auth_uri.clone()
+                        }
+                    }
+                };
 
                 let (ok, stdout, stderr) = run_gio_command(&["mount", &uri]).await;
-                if ok {
-                    let mut guard = self.inner.write().await;
-                    guard.gvfs_mounted = true;
+                let stderr_lower = stderr.to_ascii_lowercase();
+                let already_mounted = stderr_lower.contains("already mounted")
+                    || stderr_lower.contains("zaten bağlı");
+                let mounted = ok || already_mounted;
+
+                let mut opened = false;
+                if mounted {
+                    {
+                        let mut guard = self.inner.write().await;
+                        guard.gvfs_mounted = true;
+                    }
+                    opened = crate::spawn_open_uri_in_file_manager(&uri);
                 }
                 let _ = ctx
                     .event_tx
                     .send(DaemonEvent::ModuleStatusUpdated(self.status().await));
                 Ok(json!({
-                    "mounted": ok,
+                    "mounted": mounted,
                     "uri": uri,
+                    "opened": opened,
                     "command": format!("gio mount '{}'", uri),
                     "stdout": stdout,
                     "stderr": stderr,
@@ -380,11 +409,30 @@ impl RoasdModule for LiveFilesystemModule {
             }
             "unmount" => {
                 let cmds = self.mount_commands().await;
-                let uri = params
+                let remote_mount = self.inner.read().await.remote_mount.clone();
+                let explicit_raw = params
                     .get("uri")
+                    .or_else(|| params.get("url"))
                     .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| cmds.gvfs_uri.clone());
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+
+                let uri = match explicit_raw {
+                    Some(raw) => {
+                        let token = remote_mount
+                            .as_ref()
+                            .map(|rm| rm.auth_token.as_str())
+                            .filter(|t| !t.is_empty());
+                        build_authenticated_dav_uri(raw, token)
+                    }
+                    None => {
+                        if let Some(ref rm) = remote_mount {
+                            build_authenticated_dav_uri(&rm.webdav_url, Some(&rm.auth_token))
+                        } else {
+                            cmds.gvfs_auth_uri.clone()
+                        }
+                    }
+                };
 
                 let (ok, stdout, stderr) = run_gio_command(&["mount", "-u", &uri]).await;
                 if ok {
@@ -1024,6 +1072,34 @@ fn guess_mime(filename: &str) -> &'static str {
     }
 }
 
+pub fn build_authenticated_dav_uri(raw_url: &str, token: Option<&str>) -> String {
+    let trimmed = raw_url.trim();
+    let token = token.map(str::trim).filter(|t| !t.is_empty());
+
+    let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("http://") {
+        ("dav://", r)
+    } else if let Some(r) = trimmed.strip_prefix("https://") {
+        ("davs://", r)
+    } else if let Some(r) = trimmed.strip_prefix("dav://") {
+        ("dav://", r)
+    } else if let Some(r) = trimmed.strip_prefix("davs://") {
+        ("davs://", r)
+    } else if let Some(r) = trimmed.strip_prefix("webdav://") {
+        ("dav://", r)
+    } else {
+        return trimmed.to_string();
+    };
+
+    let authority = rest.split('/').next().unwrap_or(rest);
+    if authority.contains('@') {
+        format!("{}{}", scheme, rest)
+    } else if let Some(tok) = token {
+        format!("{}roasd:{}@{}", scheme, tok, rest)
+    } else {
+        format!("{}{}", scheme, rest)
+    }
+}
+
 fn generate_session_token() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
@@ -1220,5 +1296,21 @@ mod tests {
 
         module.stop().await.unwrap();
         let _ = fs::remove_dir_all(&tmp).await;
+    }
+
+    #[test]
+    fn test_build_authenticated_dav_uri() {
+        assert_eq!(
+            build_authenticated_dav_uri("http://192.168.1.42:47893/", Some("secret123")),
+            "dav://roasd:secret123@192.168.1.42:47893/"
+        );
+        assert_eq!(
+            build_authenticated_dav_uri("dav://192.168.1.42:47893/", Some("tok")),
+            "dav://roasd:tok@192.168.1.42:47893/"
+        );
+        assert_eq!(
+            build_authenticated_dav_uri("dav://roasd:already@192.168.1.42:47893/", Some("tok")),
+            "dav://roasd:already@192.168.1.42:47893/"
+        );
     }
 }

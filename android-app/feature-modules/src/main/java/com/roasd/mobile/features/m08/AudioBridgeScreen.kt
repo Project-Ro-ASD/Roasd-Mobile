@@ -25,6 +25,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.roasd.mobile.features.bridge.FeatureBridge
 import com.roasd.mobile.features.bridge.FeatureModuleIds
@@ -38,9 +39,9 @@ fun AudioBridgeScreen(
     bridge: FeatureBridge,
     modifier: Modifier = Modifier,
 ) {
-    val engine = remember(bridge) { AudioBridgeEngine(bridge) }
+    val context = LocalContext.current
+    val engine = remember(bridge, context) { AudioBridgeEngine(bridge, context) }
     val state by engine.state.collectAsState()
-    val incoming by bridge.incomingEvents.collectAsState()
     var localError by remember { mutableStateOf<String?>(null) }
 
     val micPermissionLauncher = rememberLauncherForActivityResult(
@@ -55,10 +56,11 @@ fun AudioBridgeScreen(
         }
     }
 
-    LaunchedEffect(incoming) {
-        val env = incoming ?: return@LaunchedEffect
-        if (env.moduleId == FeatureModuleIds.M08_AUDIO_BRIDGE && env.type == "audio_bridge_control") {
-            runCatching { engine.handleIncomingControl(env.dataAsJsonObject()) }
+    LaunchedEffect(bridge) {
+        bridge.incomingEvents.collect { env ->
+            if (env.moduleId == FeatureModuleIds.M08_AUDIO_BRIDGE && env.type == "audio_bridge_control") {
+                runCatching { engine.handleIncomingControl(env.dataAsJsonObject()) }
+            }
         }
     }
 

@@ -26,7 +26,7 @@ export function renderQrModal(state: AppState): string {
           Telefonunuzdaki Roasd-Mobile uygulamasından <strong>QR Tara</strong> seçeneğini açıp bu kodu okutun.
         </p>
 
-        <span class="badge" data-variant="secondary">
+        <span class="badge" data-variant="secondary" data-live="qr-countdown">
           Geçerlilik: ${min}:${String(sec).padStart(2, '0')}
         </span>
 

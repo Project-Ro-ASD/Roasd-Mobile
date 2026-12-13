@@ -22,6 +22,8 @@ import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
 import com.roasd.mobile.MainActivity
 import com.roasd.mobile.R
+import com.roasd.mobile.features.m12.RoasdNotificationBridge
+import com.roasd.mobile.features.m15.BatteryGuardPrefs
 import com.roasd.mobile.modules.M01TransportManager
 import com.roasd.mobile.modules.M02ResumableTransfer
 import com.roasd.mobile.modules.M03DropZoneSync
@@ -29,14 +31,19 @@ import com.roasd.mobile.modules.M04SafWebDavServer
 import com.roasd.mobile.modules.M05SmartClipboard
 import com.roasd.mobile.modules.M20QrPairingDiagnostics
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 
 /**
  * Neutral event contract forwarded to `:feature-modules` without circular dependencies.
@@ -124,8 +131,11 @@ class RoasdCoreService : LifecycleService() {
     lateinit var pairingDiagnostics: M20QrPairingDiagnostics
         private set
 
-    private val _incomingFeatureEvent = MutableStateFlow<IncomingFeatureEvent?>(null)
-    val incomingFeatureEvent: StateFlow<IncomingFeatureEvent?> = _incomingFeatureEvent.asStateFlow()
+    private val _incomingFeatureEvents = MutableSharedFlow<IncomingFeatureEvent>(
+        extraBufferCapacity = 64,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+    val incomingFeatureEvents: SharedFlow<IncomingFeatureEvent> = _incomingFeatureEvents.asSharedFlow()
 
     private val _moduleStatuses = MutableStateFlow(defaultModuleStatuses())
     val moduleStatuses: StateFlow<List<ModuleStatusSnapshot>> = _moduleStatuses.asStateFlow()
@@ -227,14 +237,20 @@ class RoasdCoreService : LifecycleService() {
                     }
 
                     if (transportManager.status.value.connected && percent >= 0) {
-                        val payloadJson = org.json.JSONObject().apply {
+                        val guardEnabled = BatteryGuardPrefs.isEnabled(applicationContext)
+                        val chargeLimit = if (guardEnabled) {
+                            BatteryGuardPrefs.getLimitPercent(applicationContext)
+                        } else {
+                            100
+                        }
+                        val payloadJson = JSONObject().apply {
                             put("device_role", "phone")
                             put("percent", percent)
                             put("charging", charging)
                             put("current_ma", currentMa)
                             put("voltage_mv", voltageMv)
                             put("temperature_c", tempTenths / 10.0)
-                            put("charge_limit_percent", 80)
+                            put("charge_limit_percent", chargeLimit)
                         }.toString()
                         dispatchExternalPayload("m15_battery_thermal", "battery_telemetry", payloadJson)
                     }
@@ -266,6 +282,8 @@ class RoasdCoreService : LifecycleService() {
         if (::transportManager.isInitialized) runCatching { transportManager.stop() }
         super.onDestroy()
     }
+
+    fun signWithDeviceKey(message: ByteArray): String = identity.signB64(message)
 
     /**
      * Bridge hook used by `:feature-modules` to send JSON payloads over the active transport.
@@ -349,13 +367,43 @@ class RoasdCoreService : LifecycleService() {
                 ModuleId.M05SmartClipboard -> clipboardModule.handleEnvelope(envelope)
                 ModuleId.M20SecurityDiagnostics -> pairingDiagnostics.handleEnvelope(envelope)
                 else -> {
-                    _incomingFeatureEvent.value = IncomingFeatureEvent(
-                        id = envelope.id,
-                        moduleId = envelope.module.wireName,
-                        type = envelope.payload.type,
-                        jsonData = envelope.payload.data.toString(),
-                        sourceDevice = envelope.sourceDevice
+                    val jsonText = envelope.payload.data.toString()
+                    if (envelope.module == ModuleId.M12SmartNotifications &&
+                        envelope.payload.type in setOf("dnd_state", "notification_reply", "notification_event")
+                    ) {
+                        runCatching {
+                            RoasdNotificationBridge.handleIncomingEnvelope(
+                                context = applicationContext,
+                                type = envelope.payload.type,
+                                data = JSONObject(jsonText)
+                            )
+                        }
+                    } else if (envelope.module == ModuleId.M15BatteryThermal &&
+                        envelope.payload.type == "battery_telemetry"
+                    ) {
+                        runCatching {
+                            val obj = JSONObject(jsonText)
+                            val role = obj.optString("device_role", "")
+                            if (role == "phone" && obj.has("charge_limit_percent") && !obj.isNull("charge_limit_percent")) {
+                                val remoteLimit = obj.optInt("charge_limit_percent", 80)
+                                BatteryGuardPrefs.save(
+                                    applicationContext,
+                                    enabled = remoteLimit < 100,
+                                    limitPercent = remoteLimit.coerceIn(70, 95)
+                                )
+                            }
+                        }
+                    }
+                    _incomingFeatureEvents.tryEmit(
+                        IncomingFeatureEvent(
+                            id = envelope.id,
+                            moduleId = envelope.module.wireName,
+                            type = envelope.payload.type,
+                            jsonData = jsonText,
+                            sourceDevice = envelope.sourceDevice
+                        )
                     )
+                    Unit
                 }
             }
         }

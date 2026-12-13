@@ -1,8 +1,20 @@
 package com.roasd.mobile.modules
 
+import android.Manifest
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.content.ContentValues
 import android.content.Context
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import com.roasd.mobile.R
 import com.roasd.mobile.core.Envelope
 import com.roasd.mobile.core.ModuleId
 import com.roasd.mobile.core.Payload
@@ -344,17 +356,8 @@ class M02ResumableTransfer(
                 }
 
                 if (!ctx.cancelled) {
+                    // Only the receiver emits TRANSFER_COMPLETE after verifying SHA-256.
                     updateState(ctx.transferId) { it.copy(status = TransferStatus.VERIFYING) }
-                    sendEnvelope(
-                        Envelope.create(
-                            module = ModuleId.M02ResumableTransfer,
-                            sourceDevice = localDeviceId(),
-                            payload = Payload.of(
-                                PayloadTypes.TRANSFER_COMPLETE,
-                                TransferCompleteData(transferId = ctx.transferId, verifiedSha256 = true)
-                            )
-                        )
-                    )
                 }
             }
         }.onFailure {
@@ -431,6 +434,8 @@ class M02ResumableTransfer(
                 if (verified) {
                     if (ctx.finalFile.exists()) ctx.finalFile.delete()
                     ctx.partFile.renameTo(ctx.finalFile)
+                    exportToPublicDownloads(ctx.finalFile, ctx.offer.relativePath)
+                    postTransferReceivedNotification(ctx.finalFile.name)
                 }
                 updateState(chunk.transferId) {
                     it.copy(
@@ -456,6 +461,80 @@ class M02ResumableTransfer(
             updateState(chunk.transferId) {
                 it.copy(status = TransferStatus.FAILED, error = "Dosya yazılamadı")
             }
+        }
+    }
+
+    private fun exportToPublicDownloads(sourceFile: File, relativePath: String) {
+        runCatching {
+            if (!sourceFile.exists() || !sourceFile.isFile) return
+            val displayName = sourceFile.name.ifBlank { "alinan_dosya" }
+            val ext = displayName.substringAfterLast('.', "").lowercase()
+            val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+                ?: "application/octet-stream"
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val subDir = relativePath.replace('\\', '/').substringBeforeLast('/', "")
+                    .split("/")
+                    .filter { it.isNotBlank() && it != "." && it != ".." }
+                    .joinToString("/")
+                val relDir = if (subDir.isNotBlank()) {
+                    "${Environment.DIRECTORY_DOWNLOADS}/RoasdTransfers/$subDir"
+                } else {
+                    "${Environment.DIRECTORY_DOWNLOADS}/RoasdTransfers"
+                }
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
+                    put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, relDir)
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+                val resolver = context.contentResolver
+                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return
+                resolver.openOutputStream(uri)?.use { out ->
+                    sourceFile.inputStream().use { input -> input.copyTo(out) }
+                }
+                val doneValues = ContentValues().apply {
+                    put(MediaStore.MediaColumns.IS_PENDING, 0)
+                }
+                resolver.update(uri, doneValues, null, null)
+            } else {
+                @Suppress("DEPRECATION")
+                val targetDir = File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                    "RoasdTransfers"
+                ).apply { mkdirs() }
+                sourceFile.copyTo(File(targetDir, displayName), overwrite = true)
+            }
+        }
+    }
+
+    private fun postTransferReceivedNotification(fileName: String) {
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                return
+            }
+            val nm = context.getSystemService(NotificationManager::class.java) ?: return
+            val channelId = "roasd_file_transfers"
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val channel = NotificationChannel(
+                    channelId,
+                    "Dosya Aktarımları",
+                    NotificationManager.IMPORTANCE_DEFAULT
+                ).apply {
+                    description = "Bilgisayardan alınan dosya bildirimleri"
+                }
+                nm.createNotificationChannel(channel)
+            }
+            val notification = NotificationCompat.Builder(context, channelId)
+                .setSmallIcon(R.drawable.ic_launcher_foreground)
+                .setContentTitle("Dosya Alındı: $fileName")
+                .setContentText("İndirilenler / RoasdTransfers klasörüne kaydedildi.")
+                .setAutoCancel(true)
+                .build()
+            nm.notify(47892 + (fileName.hashCode() and 0x0FFF), notification)
         }
     }
 

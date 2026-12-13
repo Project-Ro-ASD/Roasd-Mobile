@@ -341,12 +341,28 @@ class BleProximityBiometric(
         }
     }
 
+    fun requestUnlockChallenge() {
+        runCatching {
+            _state.value = _state.value.copy(
+                lastAuthResult = "Bilgisayardan doğrulama kodu istendi...",
+                lastError = null,
+            )
+            bridge.sendJson(FeatureModuleIds.M14_BLE_PROXIMITY_LOCK, "biometric_unlock_approval") {
+                put("challenge_nonce", "")
+                put("approved", false)
+                put("signature_b64", "")
+            }
+        }
+    }
+
     fun dispatchApproval(challengeNonce: String, approved: Boolean) {
         runCatching {
             val signature = if (approved) {
-                val digest = MessageDigest.getInstance("SHA-256")
-                    .digest("roasd-biometric-v1:$challengeNonce".toByteArray(Charsets.UTF_8))
-                Base64.encodeToString(digest, Base64.NO_WRAP)
+                val domainBytes = "roasd-unlock:$challengeNonce".toByteArray(Charsets.UTF_8)
+                bridge.signWithDeviceKey(domainBytes) ?: run {
+                    val digest = MessageDigest.getInstance("SHA-256").digest(domainBytes)
+                    Base64.encodeToString(digest, Base64.NO_WRAP)
+                }
             } else {
                 ""
             }

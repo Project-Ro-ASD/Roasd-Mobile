@@ -76,8 +76,11 @@ export function renderSmartView(state: AppState): string {
         <div class="card-head">
           <div>
             <h2>${icon('key', 18)} Doğrulama Kodları (2FA)</h2>
-            <p class="card-subtitle">Gelen kodlar otomatik kopyalanır ve 60 sn sonra silinir</p>
+            <p class="card-subtitle">Gelen kodlar otomatik kopyalanır ve ${state.otpDefaultTtlSecs} sn sonra silinir</p>
           </div>
+          <button class="small outline" data-action="otp-wipe">
+            Panoyu Temizle
+          </button>
         </div>
 
         ${
@@ -144,6 +147,16 @@ export function renderSmartView(state: AppState): string {
             data-action="ble-bio"
             ${state.bleProximity.biometricRequired ? 'checked' : ''}
           />
+        </div>
+
+        <div class="setting-row" style="padding-bottom:0">
+          <div class="setting-label">
+            <strong>Anında Kilitle</strong>
+            <small>Bilgisayar oturumunu hemen kilitler</small>
+          </div>
+          <button class="small outline" data-action="ble-lock-now">
+            ${icon('lock', 13)} Şimdi Kilitle
+          </button>
         </div>
       </article>
     </div>
@@ -340,12 +353,14 @@ export function renderSmartView(state: AppState): string {
           <form data-form="rule-add">
             <input type="text" name="name" placeholder="Kural açıklaması" required />
             <select name="trigger" aria-label="Tetikleyici">
-              <option value="phone_incoming_call">Telefon çaldığında</option>
-              <option value="desktop_fullscreen_changed">Tam ekran açıldığında</option>
-              <option value="phone_battery_threshold">Pil %80 olduğunda</option>
+              <option value="incoming_call">Telefon çaldığında</option>
+              <option value="fullscreen_entered">Tam ekran açıldığında</option>
+              <option value="wifi_home_connected">Ev Wi-Fi ağına bağlandığında</option>
+              <option value="battery_below_20">Pil %20 altına düştüğünde</option>
+              <option value="battery_charge_limit_reached">Pil %80 olduğunda</option>
             </select>
             <select name="action" aria-label="Eylem">
-              <option value="pipewire_duck_and_pause">Bilgisayar sesini kıs</option>
+              <option value="duck_audio_and_pause_media">Bilgisayar sesini kıs</option>
               <option value="set_phone_dnd">Telefonu sessize al</option>
               <option value="desktop_notify">Bilgisayarda bildirim göster</option>
             </select>

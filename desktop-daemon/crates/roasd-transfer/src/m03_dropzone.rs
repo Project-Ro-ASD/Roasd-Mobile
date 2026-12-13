@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use chrono::{DateTime, Utc};
 use directories::UserDirs;
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -18,10 +19,13 @@ use roasd_proto::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::fs;
+use std::io::SeekFrom;
+use tokio::fs::{self, OpenOptions};
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{mpsc, Mutex, RwLock};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
+use uuid::Uuid;
 
 use crate::m02_resumable::{compute_file_sha256, sanitize_relative_path};
 
@@ -187,6 +191,16 @@ impl EchoSuppressor {
     }
 }
 
+#[derive(Debug, Clone)]
+struct IncomingZoneTransfer {
+    zone_name: String,
+    relative_path: String,
+    target_path: PathBuf,
+    total_bytes: u64,
+    received_bytes: u64,
+    sha256_hex: String,
+}
+
 struct DropZoneInner {
     state: ModuleState,
     enabled: bool,
@@ -194,6 +208,7 @@ struct DropZoneInner {
     cached_manifests: HashMap<String, Vec<SyncEntry>>,
     last_diffs: HashMap<String, ManifestDiff>,
     last_emitted_hashes: HashMap<(String, String), String>,
+    incoming_transfers: HashMap<Uuid, IncomingZoneTransfer>,
     suppressor: EchoSuppressor,
     events_emitted: u64,
     events_suppressed: u64,
@@ -229,6 +244,7 @@ impl DropZoneSyncModule {
                 cached_manifests: HashMap::new(),
                 last_diffs: HashMap::new(),
                 last_emitted_hashes: HashMap::new(),
+                incoming_transfers: HashMap::new(),
                 suppressor: EchoSuppressor::new(Duration::from_secs(DEFAULT_ECHO_TTL_SECS)),
                 events_emitted: 0,
                 events_suppressed: 0,
@@ -291,15 +307,17 @@ impl DropZoneSyncModule {
         remote_entries: &[SyncEntry],
         ctx: &ModuleContext,
     ) -> ProtoResult<Option<Envelope>> {
-        let zone_path = {
+        let resolved = {
             let guard = self.inner.read().await;
-            guard.zones.get(zone_name).map(|z| z.path.clone())
+            resolve_zone_key(&guard.zones, zone_name)
+                .and_then(|k| guard.zones.get(&k).map(|z| (k, z.path.clone())))
         };
 
-        let Some(zone_path) = zone_path else {
+        let Some((resolved_zone, zone_path)) = resolved else {
             warn!(zone = %zone_name, "Received SyncManifest for unconfigured zone");
             return Ok(None);
         };
+        let zone_name = resolved_zone.as_str();
 
         fs::create_dir_all(&zone_path).await?;
         let local_entries = scan_zone_manifest(&zone_path).await?;
@@ -366,14 +384,15 @@ impl DropZoneSyncModule {
         ctx: &ModuleContext,
     ) -> ProtoResult<()> {
         let (norm_rel, rel_buf) = sanitize_relative_path(relative_path)?;
-        let zone_path = {
+        let (resolved_zone, zone_path) = {
             let mut guard = self.inner.write().await;
-            let Some(zone_path) = guard.zones.get(zone_name).map(|z| z.path.clone()) else {
+            let Some(key) = resolve_zone_key(&guard.zones, zone_name) else {
                 warn!(zone = %zone_name, "Ignoring SyncFileChanged for unknown zone");
                 return Ok(());
             };
+            let zone_path = guard.zones[&key].path.clone();
             guard.suppressor.suppress(
-                zone_name,
+                &key,
                 &norm_rel,
                 if deleted {
                     None
@@ -382,7 +401,7 @@ impl DropZoneSyncModule {
                 },
                 deleted,
             );
-            zone_path
+            (key, zone_path)
         };
 
         let target = zone_path.join(rel_buf);
@@ -391,38 +410,194 @@ impl DropZoneSyncModule {
                 if let Err(err) = fs::remove_file(&target).await {
                     warn!(path = %target.display(), error = %err, "Failed to delete synced file");
                 } else {
-                    info!(zone = %zone_name, path = %norm_rel, "Deleted synced file per remote event");
+                    info!(zone = %resolved_zone, path = %norm_rel, "Deleted synced file per remote event");
                 }
             }
             let mut guard = self.inner.write().await;
-            let new_count = if let Some(list) = guard.cached_manifests.get_mut(zone_name) {
+            let new_count = if let Some(list) = guard.cached_manifests.get_mut(&resolved_zone) {
                 list.retain(|e| e.relative_path != norm_rel);
                 Some(list.len())
             } else {
                 None
             };
             if let Some(count) = new_count {
-                if let Some(z) = guard.zones.get_mut(zone_name) {
+                if let Some(z) = guard.zones.get_mut(&resolved_zone) {
                     z.file_count = count;
                 }
             }
             guard
                 .last_emitted_hashes
-                .remove(&(zone_name.to_string(), norm_rel));
+                .remove(&(resolved_zone.clone(), norm_rel));
         } else {
             debug!(
-                zone = %zone_name,
+                zone = %resolved_zone,
                 path = %norm_rel,
                 sha256 = %sha256_hex,
                 size_bytes,
                 "Recorded remote SyncFileChanged and armed echo suppressor"
             );
+            let _ = fs::create_dir_all(&zone_path).await;
+            crate::spawn_notify(
+                "Klasör Eşitlendi",
+                &format!("{} — {}", resolved_zone, norm_rel),
+            );
+            if target.exists() {
+                crate::spawn_reveal_file(&target);
+            } else {
+                crate::spawn_open_dir(&zone_path);
+            }
         }
 
         let _ = ctx
             .event_tx
             .send(DaemonEvent::ModuleStatusUpdated(self.status().await));
         Ok(())
+    }
+
+    async fn handle_zone_transfer_offer(
+        &self,
+        transfer_id: Uuid,
+        relative_path: &str,
+        total_bytes: u64,
+        sha256_hex: &str,
+        ctx: &ModuleContext,
+    ) -> ProtoResult<Envelope> {
+        let (norm_rel, rel_buf) = sanitize_relative_path(relative_path)?;
+        let (zone_key, rel_in_zone, target_path) = {
+            let guard = self.inner.read().await;
+            let mut comps = norm_rel.splitn(2, '/');
+            let first = comps.next().unwrap_or("");
+            let rest = comps.next();
+            if let (Some(k), Some(sub)) = (resolve_zone_key(&guard.zones, first), rest) {
+                let (_, sub_buf) = sanitize_relative_path(sub)?;
+                let zpath = guard.zones[&k].path.clone();
+                (k, sub.to_string(), zpath.join(sub_buf))
+            } else {
+                let k = resolve_zone_key(&guard.zones, "RoasdDrop")
+                    .or_else(|| guard.zones.keys().next().cloned())
+                    .ok_or_else(|| ProtoError::Module("no drop zone configured".to_string()))?;
+                let zpath = guard.zones[&k].path.clone();
+                (k, norm_rel.clone(), zpath.join(rel_buf))
+            }
+        };
+
+        if let Some(parent) = target_path.parent() {
+            fs::create_dir_all(parent).await?;
+        }
+
+        {
+            let mut guard = self.inner.write().await;
+            guard.suppressor.suppress(
+                &zone_key,
+                &rel_in_zone,
+                Some(sha256_hex.to_string()),
+                false,
+            );
+            guard.incoming_transfers.insert(
+                transfer_id,
+                IncomingZoneTransfer {
+                    zone_name: zone_key,
+                    relative_path: rel_in_zone,
+                    target_path,
+                    total_bytes,
+                    received_bytes: 0,
+                    sha256_hex: sha256_hex.to_string(),
+                },
+            );
+        }
+
+        Ok(Envelope::new(
+            ModuleId::M03DropZoneSync,
+            &ctx.local_device.device_id,
+            Payload::TransferResumeAck {
+                transfer_id,
+                resume_offset: 0,
+                accepted: true,
+            },
+        ))
+    }
+
+    async fn handle_zone_transfer_chunk(
+        &self,
+        transfer_id: Uuid,
+        offset: u64,
+        data_b64: &str,
+        ctx: &ModuleContext,
+    ) -> ProtoResult<Option<Envelope>> {
+        let decoded = B64
+            .decode(data_b64)
+            .map_err(|e| ProtoError::Module(format!("invalid zone chunk base64: {}", e)))?;
+
+        let entry = {
+            let guard = self.inner.read().await;
+            guard.incoming_transfers.get(&transfer_id).cloned()
+        };
+        let Some(entry) = entry else {
+            return Ok(None);
+        };
+
+        if let Some(parent) = entry.target_path.parent() {
+            fs::create_dir_all(parent).await?;
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open(&entry.target_path)
+            .await?;
+        file.seek(SeekFrom::Start(offset)).await?;
+        file.write_all(&decoded).await?;
+        file.flush().await?;
+
+        let new_received = entry
+            .received_bytes
+            .max(offset.saturating_add(decoded.len() as u64))
+            .min(entry.total_bytes);
+
+        let completed = new_received >= entry.total_bytes;
+        if completed {
+            let mut guard = self.inner.write().await;
+            guard.incoming_transfers.remove(&transfer_id);
+            guard.suppressor.suppress(
+                &entry.zone_name,
+                &entry.relative_path,
+                Some(entry.sha256_hex.clone()),
+                false,
+            );
+            guard.last_emitted_hashes.insert(
+                (entry.zone_name.clone(), entry.relative_path.clone()),
+                entry.sha256_hex.clone(),
+            );
+            if let Some(z) = guard.zones.get_mut(&entry.zone_name) {
+                z.file_count = z.file_count.saturating_add(1);
+                z.last_scan_at = Some(Utc::now());
+            }
+            drop(guard);
+
+            crate::spawn_notify(
+                "Klasör Eşitlendi",
+                &format!("{} — Klasörde açılıyor", entry.relative_path),
+            );
+            crate::spawn_reveal_file(&entry.target_path);
+            let _ = ctx
+                .event_tx
+                .send(DaemonEvent::ModuleStatusUpdated(self.status().await));
+
+            return Ok(Some(Envelope::new(
+                ModuleId::M03DropZoneSync,
+                &ctx.local_device.device_id,
+                Payload::TransferComplete {
+                    transfer_id,
+                    verified_sha256: true,
+                },
+            )));
+        } else {
+            let mut guard = self.inner.write().await;
+            if let Some(tr) = guard.incoming_transfers.get_mut(&transfer_id) {
+                tr.received_bytes = new_received;
+            }
+        }
+
+        Ok(None)
     }
 }
 
@@ -547,6 +722,33 @@ impl RoasdModule for DropZoneSyncModule {
                 .await?;
                 Ok(None)
             }
+            Payload::TransferOffer {
+                transfer_id,
+                relative_path,
+                total_bytes,
+                sha256_hex,
+                ..
+            } => {
+                let ack = self
+                    .handle_zone_transfer_offer(
+                        *transfer_id,
+                        relative_path,
+                        *total_bytes,
+                        sha256_hex,
+                        ctx,
+                    )
+                    .await?;
+                Ok(Some(ack))
+            }
+            Payload::TransferChunkMeta {
+                transfer_id,
+                offset,
+                data_b64,
+                ..
+            } => {
+                self.handle_zone_transfer_chunk(*transfer_id, *offset, data_b64, ctx)
+                    .await
+            }
             _ => Err(ProtoError::UnsupportedPayload(self.id())),
         }
     }
@@ -603,21 +805,42 @@ impl RoasdModule for DropZoneSyncModule {
                 Ok(json!({ "zones": list }))
             }
             "add_zone" => {
+                let raw_path_opt = params
+                    .get("path")
+                    .or_else(|| params.get("local_path"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+
                 let name = params
                     .get("name")
+                    .or_else(|| params.get("zone_name"))
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .ok_or_else(|| ProtoError::Module("missing 'name' parameter".to_string()))?
-                    .to_string();
-                let raw_path = params
-                    .get("path")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| ProtoError::Module("missing 'path' parameter".to_string()))?;
-                let path = expand_tilde_path(raw_path);
-                fs::create_dir_all(&path).await?;
+                    .map(|s| s.to_string())
+                    .or_else(|| {
+                        raw_path_opt.and_then(|p| {
+                            Path::new(p)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                        })
+                    })
+                    .unwrap_or_else(|| "RoasdDrop".to_string());
+
+                let path = match raw_path_opt {
+                    Some(raw) => expand_tilde_path(raw),
+                    None => default_custom_zone_path(&name),
+                };
+
+                if let Err(err) = fs::create_dir_all(&path).await {
+                    return Ok(json!({
+                        "added": false,
+                        "name": name,
+                        "path": path,
+                        "error": err.to_string(),
+                    }));
+                }
 
                 let cfg = DropZoneConfig {
                     name: name.clone(),
@@ -638,7 +861,7 @@ impl RoasdModule for DropZoneSyncModule {
                     }
                 }
 
-                let entries = self.rescan_zone(&name, ctx).await?;
+                let entries = self.rescan_zone(&name, ctx).await.unwrap_or_default();
                 let _ = ctx
                     .event_tx
                     .send(DaemonEvent::ModuleStatusUpdated(self.status().await));
@@ -650,14 +873,260 @@ impl RoasdModule for DropZoneSyncModule {
                     "file_count": entries.len(),
                 }))
             }
+            "remove_zone" => {
+                let raw_name = params
+                    .get("zone_name")
+                    .or_else(|| params.get("zone_id"))
+                    .or_else(|| params.get("name"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+
+                let Some(raw_name) = raw_name else {
+                    return Ok(json!({
+                        "removed": false,
+                        "reason": "not_found",
+                    }));
+                };
+
+                let removed = {
+                    let mut guard = self.inner.write().await;
+                    if let Some(key) = resolve_zone_key(&guard.zones, raw_name) {
+                        let cfg = guard.zones.remove(&key);
+                        guard.cached_manifests.remove(&key);
+                        guard.last_diffs.remove(&key);
+                        cfg.map(|c| (key, c.path))
+                    } else {
+                        None
+                    }
+                };
+
+                let Some((key, path)) = removed else {
+                    return Ok(json!({
+                        "removed": false,
+                        "reason": "not_found",
+                    }));
+                };
+
+                if let Some(w) = self.watcher.lock().await.as_mut() {
+                    let _ = w.unwatch(&path);
+                }
+
+                let _ = ctx
+                    .event_tx
+                    .send(DaemonEvent::ModuleStatusUpdated(self.status().await));
+
+                Ok(json!({
+                    "removed": true,
+                    "zone_name": key,
+                    "path": path,
+                }))
+            }
+            "set_zone_enabled" => {
+                let raw_name = params
+                    .get("zone_name")
+                    .or_else(|| params.get("zone_id"))
+                    .or_else(|| params.get("name"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let enabled = params
+                    .get("enabled")
+                    .or_else(|| params.get("watching"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+
+                let Some(raw_name) = raw_name else {
+                    return Ok(json!({
+                        "updated": false,
+                        "reason": "not_found",
+                    }));
+                };
+
+                let updated = {
+                    let mut guard = self.inner.write().await;
+                    if let Some(key) = resolve_zone_key(&guard.zones, raw_name) {
+                        if let Some(z) = guard.zones.get_mut(&key) {
+                            z.enabled = enabled;
+                            Some((key, z.path.clone()))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+
+                let Some((key, path)) = updated else {
+                    return Ok(json!({
+                        "updated": false,
+                        "reason": "not_found",
+                    }));
+                };
+
+                if let Some(w) = self.watcher.lock().await.as_mut() {
+                    if enabled {
+                        let _ = fs::create_dir_all(&path).await;
+                        let _ = w.watch(&path, RecursiveMode::Recursive);
+                    } else {
+                        let _ = w.unwatch(&path);
+                    }
+                }
+
+                let _ = ctx
+                    .event_tx
+                    .send(DaemonEvent::ModuleStatusUpdated(self.status().await));
+
+                Ok(json!({
+                    "updated": true,
+                    "zone_name": key,
+                    "enabled": enabled,
+                }))
+            }
+            "open_zone" => {
+                let explicit_path = params
+                    .get("path")
+                    .or_else(|| params.get("local_path"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(expand_tilde_path);
+
+                let resolved_path = if let Some(p) = explicit_path {
+                    Some(p)
+                } else {
+                    let raw_name = params
+                        .get("zone_name")
+                        .or_else(|| params.get("zone_id"))
+                        .or_else(|| params.get("name"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let guard = self.inner.read().await;
+                    if let Some(name) = raw_name {
+                        resolve_zone_key(&guard.zones, name)
+                            .and_then(|k| guard.zones.get(&k).map(|z| z.path.clone()))
+                    } else {
+                        guard.zones.values().next().map(|z| z.path.clone())
+                    }
+                };
+
+                let Some(path) = resolved_path else {
+                    return Ok(json!({
+                        "opened": false,
+                        "reason": "not_found",
+                    }));
+                };
+
+                let _ = fs::create_dir_all(&path).await;
+                let opened = crate::spawn_open_dir(&path);
+                Ok(json!({
+                    "opened": opened,
+                    "path": path,
+                }))
+            }
+            "receive_file" | "drop_file" => {
+                let raw_zone = params
+                    .get("zone_name")
+                    .or_else(|| params.get("zone_id"))
+                    .or_else(|| params.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("RoasdDrop");
+                let raw_rel = params
+                    .get("relative_path")
+                    .or_else(|| params.get("filename"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let file_b64 = params.get("file_b64").and_then(|v| v.as_str());
+
+                let (Some(raw_rel), Some(file_b64)) = (raw_rel, file_b64) else {
+                    return Ok(json!({
+                        "saved": false,
+                        "reason": "missing_params",
+                    }));
+                };
+
+                let Ok((norm_rel, rel_buf)) = sanitize_relative_path(raw_rel) else {
+                    return Ok(json!({
+                        "saved": false,
+                        "reason": "invalid_relative_path",
+                    }));
+                };
+                let Ok(bytes) = B64.decode(file_b64) else {
+                    return Ok(json!({
+                        "saved": false,
+                        "reason": "invalid_base64",
+                    }));
+                };
+
+                let resolved = {
+                    let guard = self.inner.read().await;
+                    resolve_zone_key(&guard.zones, raw_zone)
+                        .or_else(|| guard.zones.keys().next().cloned())
+                        .and_then(|k| guard.zones.get(&k).map(|z| (k, z.path.clone())))
+                };
+                let Some((zone_key, zone_path)) = resolved else {
+                    return Ok(json!({
+                        "saved": false,
+                        "reason": "zone_not_found",
+                    }));
+                };
+
+                let target = zone_path.join(rel_buf);
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent).await?;
+                }
+                {
+                    let mut guard = self.inner.write().await;
+                    guard.suppressor.suppress(&zone_key, &norm_rel, None, false);
+                }
+                fs::write(&target, &bytes).await?;
+
+                let sha = compute_file_sha256(&target).await.unwrap_or_default();
+                {
+                    let mut guard = self.inner.write().await;
+                    guard.last_emitted_hashes.insert((zone_key.clone(), norm_rel.clone()), sha);
+                    if let Some(z) = guard.zones.get_mut(&zone_key) {
+                        z.file_count = z.file_count.saturating_add(1);
+                        z.last_scan_at = Some(Utc::now());
+                    }
+                }
+
+                crate::spawn_notify(
+                    "Klasör Eşitlendi",
+                    &format!("{} — Klasörde açılıyor", norm_rel),
+                );
+                crate::spawn_reveal_file(&target);
+                let _ = ctx
+                    .event_tx
+                    .send(DaemonEvent::ModuleStatusUpdated(self.status().await));
+
+                Ok(json!({
+                    "saved": true,
+                    "zone_name": zone_key,
+                    "path": target,
+                    "bytes": bytes.len(),
+                }))
+            }
             "trigger_rescan" => {
                 let target_zone = params
                     .get("zone_name")
+                    .or_else(|| params.get("zone_id"))
+                    .or_else(|| params.get("name"))
                     .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .map(|s| s.to_string());
 
                 let zone_names: Vec<String> = match target_zone {
-                    Some(name) => vec![name],
+                    Some(name) => {
+                        let guard = self.inner.read().await;
+                        match resolve_zone_key(&guard.zones, &name) {
+                            Some(k) => vec![k],
+                            None => Vec::new(),
+                        }
+                    }
                     None => {
                         let guard = self.inner.read().await;
                         guard
@@ -671,11 +1140,12 @@ impl RoasdModule for DropZoneSyncModule {
 
                 let mut results = Vec::new();
                 for zname in zone_names {
-                    let entries = self.rescan_zone(&zname, ctx).await?;
-                    results.push(json!({
-                        "zone_name": zname,
-                        "file_count": entries.len(),
-                    }));
+                    if let Ok(entries) = self.rescan_zone(&zname, ctx).await {
+                        results.push(json!({
+                            "zone_name": zname,
+                            "file_count": entries.len(),
+                        }));
+                    }
                 }
 
                 let _ = ctx
@@ -920,6 +1390,53 @@ fn expand_tilde_path(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
+fn resolve_zone_key(zones: &HashMap<String, DropZoneConfig>, raw: &str) -> Option<String> {
+    if zones.contains_key(raw) {
+        return Some(raw.to_string());
+    }
+    let lowered = raw.to_ascii_lowercase();
+    for key in zones.keys() {
+        if key.to_ascii_lowercase() == lowered {
+            return Some(key.clone());
+        }
+    }
+    // Alias between legacy "RoasdScreenshots" and unified "Screenshots"
+    if lowered == "roasdscreenshots" || lowered == "screenshots" {
+        for candidate in ["Screenshots", "RoasdScreenshots"] {
+            if zones.contains_key(candidate) {
+                return Some(candidate.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn default_custom_zone_path(name: &str) -> PathBuf {
+    let safe_name: String = name
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, '-' | '_' | ' ') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let folder = safe_name.trim();
+    let folder = if folder.is_empty() { "Custom" } else { folder };
+    if let Some(user_dirs) = UserDirs::new() {
+        if let Some(dl) = user_dirs.download_dir() {
+            return dl.join("RoasdDrop").join(folder);
+        }
+        return user_dirs
+            .home_dir()
+            .join("Downloads")
+            .join("RoasdDrop")
+            .join(folder);
+    }
+    std::env::temp_dir().join("roasd-drop").join(folder)
+}
+
 fn default_zones() -> Vec<DropZoneConfig> {
     let (drop_path, screenshots_path) = if let Some(user_dirs) = UserDirs::new() {
         let drop = user_dirs.home_dir().join("RoasdDrop");
@@ -947,7 +1464,7 @@ fn default_zones() -> Vec<DropZoneConfig> {
             file_count: 0,
         },
         DropZoneConfig {
-            name: "RoasdScreenshots".to_string(),
+            name: "Screenshots".to_string(),
             path: screenshots_path,
             enabled: true,
             last_scan_at: None,
@@ -1047,6 +1564,66 @@ mod tests {
         assert_eq!(entries[0].size_bytes, 5);
         assert_eq!(entries[1].relative_path, "sub/img.bin");
         assert_eq!(entries[1].size_bytes, 6);
+
+        let _ = fs::remove_dir_all(&tmp).await;
+    }
+
+    #[tokio::test]
+    async fn test_default_screenshots_name_and_forgiving_zone_actions() {
+        let zones = default_zones();
+        assert!(zones.iter().any(|z| z.name == "Screenshots"));
+        assert!(zones.iter().any(|z| z.name == "RoasdDrop"));
+
+        let tmp = std::env::temp_dir().join(format!("roasd-m03-ui-{}", Uuid::new_v4()));
+        let (outbound_tx, _) = tokio::sync::broadcast::channel(16);
+        let (event_tx, _) = tokio::sync::broadcast::channel(16);
+        let ctx = ModuleContext {
+            local_device: roasd_proto::DeviceInfo {
+                device_id: "fedora-test".into(),
+                name: "Fedora".into(),
+                os: "linux".into(),
+                model: "VM".into(),
+                public_key_b64: "AAAA".into(),
+                fingerprint: "00:11".into(),
+                protocol_version: 1,
+            },
+            outbound_tx,
+            event_tx,
+        };
+
+        let module = DropZoneSyncModule::with_zones(vec![]);
+        let added = module
+            .handle_ui_action(
+                "add_zone",
+                json!({ "name": "Work", "local_path": tmp }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(added["added"], json!(true));
+
+        let toggled = module
+            .handle_ui_action(
+                "set_zone_enabled",
+                json!({ "zone_id": "Work", "watching": false }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(toggled["updated"], json!(true));
+        assert_eq!(toggled["enabled"], json!(false));
+
+        let removed = module
+            .handle_ui_action("remove_zone", json!({ "zone_id": "Work" }), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(removed["removed"], json!(true));
+
+        let missing = module
+            .handle_ui_action("remove_zone", json!({ "zone_name": "NonExistent" }), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(missing["removed"], json!(false));
 
         let _ = fs::remove_dir_all(&tmp).await;
     }

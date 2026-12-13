@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -59,14 +60,15 @@ fun ScreenMirrorScreen(
     val context = LocalContext.current
     val controller = remember(context, bridge) { ScreenMirrorController(context, bridge) }
     val state by controller.state.collectAsState()
-    val incoming by bridge.incomingEvents.collectAsState()
+    val desktopStartRequested by controller.desktopStartRequested.collectAsState()
     var pendingPackage by remember { mutableStateOf<String?>(null) }
     var localError by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(incoming) {
-        val env = incoming ?: return@LaunchedEffect
-        if (env.moduleId == FeatureModuleIds.M06_SCREEN_MIRROR && env.type == "screen_mirror_control") {
-            runCatching { controller.handleIncomingControl(env.dataAsJsonObject()) }
+    LaunchedEffect(bridge) {
+        bridge.incomingEvents.collect { env ->
+            if (env.moduleId == FeatureModuleIds.M06_SCREEN_MIRROR && env.type == "screen_mirror_control") {
+                runCatching { controller.handleIncomingControl(env.dataAsJsonObject()) }
+            }
         }
     }
 
@@ -114,6 +116,35 @@ fun ScreenMirrorScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
+        if (desktopStartRequested && !state.isStreaming) {
+            CleanCard(
+                title = "Bilgisayar Yansıtma İsteği",
+                subtitle = "Bilgisayar ekran yansıtmayı başlatmak istiyor",
+                trailing = {
+                    CleanStatusPill(label = "İstek", active = true)
+                },
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    CleanActionButton(
+                        label = "Yansıtmayı Başlat",
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            controller.dismissDesktopStartRequest()
+                            launchCapture(packageName = state.config.packageName)
+                        },
+                    )
+                    CleanActionButton(
+                        label = "Yoksay",
+                        isSecondary = true,
+                        onClick = { controller.dismissDesktopStartRequest() },
+                    )
+                }
+            }
+        }
+
         CleanCard(
             title = "Ekran Yansıtma",
             subtitle = if (state.isStreaming) {

@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use roasd_proto::envelope::AudioAppStream;
@@ -495,11 +496,34 @@ impl RoasdModule for PipeWireMixerModule {
         let ctx_clone = ctx.clone();
 
         let event_task = tokio::spawn(async move {
+            let mut poll_ticker = tokio::time::interval(Duration::from_secs(3));
+            poll_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
                     changed = shutdown_rx.changed() => {
                         if changed.is_err() || *shutdown_rx.borrow() {
                             break;
+                        }
+                    }
+                    _ = poll_ticker.tick() => {
+                        let fresh = query_live_streams().await;
+                        let (changed, snapshot_status) = {
+                            let mut st = state_ref.write().await;
+                            let diff = !streams_equal(&st.cached_streams, &fresh);
+                            if diff {
+                                st.cached_streams = fresh.clone();
+                            }
+                            (diff, build_mixer_status(&st))
+                        };
+                        if changed {
+                            let _ = ctx_clone.outbound_tx.send(Envelope::new(
+                                ModuleId::M09PipeWireMixer,
+                                ctx_clone.local_device.device_id.clone(),
+                                Payload::MixerSnapshot { streams: fresh },
+                            ));
+                            let _ = ctx_clone
+                                .event_tx
+                                .send(DaemonEvent::ModuleStatusUpdated(snapshot_status));
                         }
                     }
                     evt = event_rx.recv() => {
@@ -710,14 +734,15 @@ impl RoasdModule for PipeWireMixerModule {
             "duck" => {
                 let factor = params
                     .get("factor")
+                    .or_else(|| params.get("volume"))
                     .and_then(|v| v.as_f64())
                     .map(|f| f as f32)
                     .unwrap_or(0.25);
                 let streams = self.apply_ducking(factor, Some(ctx)).await?;
-                Ok(serde_json::json!({ "ok": true, "ducked": true, "streams": streams }))
+                Ok(serde_json::json!({ "ok": true, "ducked": true, "factor": factor, "streams": streams }))
             }
             "unduck" | "restore_ducking" => {
-                let streams = self.restore_ducking(Some(ctx)).await?;
+                let streams = self.restore_ducking(Some(ctx)).await.unwrap_or_default();
                 Ok(serde_json::json!({ "ok": true, "ducked": false, "streams": streams }))
             }
             "set_auto_duck" => {
@@ -746,6 +771,83 @@ impl RoasdModule for PipeWireMixerModule {
                 "unknown M09 PipeWire mixer UI action: {other}"
             ))),
         }
+    }
+}
+
+/// Query live PipeWire application streams via `pactl` (with `wpctl` fallback).
+async fn query_live_streams() -> Vec<AudioAppStream> {
+    if command_in_path("pactl") {
+        match run_cmd_output_timeout("pactl", ["list", "sink-inputs"], 2000).await {
+            Some(out) if out.status.success() => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                return parse_pactl_sink_inputs(&stdout);
+            }
+            Some(out) => {
+                debug!(
+                    stderr = %String::from_utf8_lossy(&out.stderr).trim(),
+                    "M09 pactl list sink-inputs returned non-zero"
+                );
+            }
+            None => {
+                debug!("M09 pactl list sink-inputs timed out or unavailable");
+            }
+        }
+    }
+
+    if command_in_path("wpctl") {
+        if let Some(out) = run_cmd_output_timeout("wpctl", ["status"], 2000).await {
+            if out.status.success() {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                return parse_wpctl_streams(&stdout);
+            }
+        }
+    }
+
+    Vec::new()
+}
+
+fn streams_equal(a: &[AudioAppStream], b: &[AudioAppStream]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(x, y)| {
+            x.stream_id == y.stream_id
+                && x.app_name == y.app_name
+                && x.media_name == y.media_name
+                && (x.volume - y.volume).abs() < 0.005
+                && x.muted == y.muted
+        })
+}
+
+fn build_mixer_status(st: &MixerState) -> ModuleStatus {
+    let summary = match st.lifecycle {
+        ModuleState::Active => {
+            if st.ducked {
+                format!("{} uygulama sesi (kısıldı)", st.cached_streams.len())
+            } else {
+                format!("{} aktif uygulama sesi", st.cached_streams.len())
+            }
+        }
+        ModuleState::Degraded => "Ses denetimi kullanılamıyor".to_string(),
+        ModuleState::Ready => "Hazır".to_string(),
+        ModuleState::Inactive => "Kapalı".to_string(),
+        ModuleState::Error => "Ses karıştırıcı hatası".to_string(),
+    };
+
+    ModuleStatus {
+        id: ModuleId::M09PipeWireMixer,
+        number: ModuleId::M09PipeWireMixer.number(),
+        title: ModuleId::M09PipeWireMixer.title().to_string(),
+        state: st.lifecycle,
+        enabled: st.enabled,
+        summary,
+        metrics: serde_json::json!({
+            "stream_count": st.cached_streams.len(),
+            "streams": st.cached_streams,
+            "ducked": st.ducked,
+            "duck_factor": st.duck_factor,
+            "auto_duck_on_call": st.auto_duck_on_call,
+            "pactl_available": st.pactl_available,
+            "wpctl_available": st.wpctl_available,
+        }),
     }
 }
 

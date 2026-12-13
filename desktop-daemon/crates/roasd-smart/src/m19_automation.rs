@@ -96,11 +96,52 @@ pub fn default_automation_rules() -> Vec<AutomationRule> {
     ]
 }
 
-/// Pure rule evaluator returning all enabled rules matching a given trigger name.
+/// Normalize trigger aliases across Android, Desktop UI, and Rust into canonical trigger names.
+pub fn normalize_trigger(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "phone_call_started" | "phone_incoming_call" | "incoming_call" | "call_started" => {
+            "incoming_call".to_string()
+        }
+        "phone_call_ended" | "call_hangup" | "call_ended" => "call_ended".to_string(),
+        "fullscreen_start" | "fullscreen_entered" | "pc_fullscreen_entered" => {
+            "fullscreen_entered".to_string()
+        }
+        "fullscreen_exit" | "fullscreen_exited" | "pc_fullscreen_exited" => {
+            "fullscreen_exited".to_string()
+        }
+        "connected" | "device_connected" | "phone_connected" => "device_connected".to_string(),
+        "disconnected" | "device_disconnected" | "phone_disconnected" => {
+            "device_disconnected".to_string()
+        }
+        other => other.to_string(),
+    }
+}
+
+/// Normalize action aliases across Android, Desktop UI, and Rust into canonical action names.
+pub fn normalize_action(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "duck_pipewire_audio"
+        | "pipewire_duck_and_pause"
+        | "duck_audio_and_pause_media"
+        | "duck_audio" => "duck_audio_and_pause_media".to_string(),
+        "restore_pipewire_audio"
+        | "pipewire_restore_and_resume"
+        | "restore_audio_and_resume_media"
+        | "restore_audio" => "restore_audio_and_resume_media".to_string(),
+        "phone_dnd" | "toggle_phone_dnd" | "set_phone_dnd" | "enable_phone_dnd" => {
+            "set_phone_dnd".to_string()
+        }
+        "shell_command" | "exec" | "run_command" => "run_command".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Pure rule evaluator returning all enabled rules matching a given trigger name (with alias normalization).
 pub fn evaluate_matching_rules(rules: &[AutomationRule], trigger: &str) -> Vec<AutomationRule> {
+    let target = normalize_trigger(trigger);
     rules
         .iter()
-        .filter(|r| r.enabled && r.trigger.eq_ignore_ascii_case(trigger))
+        .filter(|r| r.enabled && normalize_trigger(&r.trigger) == target)
         .cloned()
         .collect()
 }
@@ -270,7 +311,8 @@ async fn execute_rule_action(
     rule: &AutomationRule,
     ctx: &ModuleContext,
 ) -> String {
-    match rule.action.as_str() {
+    let canonical_action = normalize_action(&rule.action);
+    match canonical_action.as_str() {
         "duck_audio_and_pause_media" => {
             let volume_pct = rule
                 .params
@@ -384,11 +426,7 @@ async fn execute_rule_action(
 }
 
 async fn get_pipewire_volume() -> Option<f32> {
-    let output = Command::new("wpctl")
-        .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
-        .output()
-        .await
-        .ok()?;
+    let output = crate::run_output_timeout("wpctl", ["get-volume", "@DEFAULT_AUDIO_SINK@"], 2000).await?;
     if !output.status.success() {
         return None;
     }
@@ -398,14 +436,8 @@ async fn get_pipewire_volume() -> Option<f32> {
 
 async fn set_pipewire_volume(ratio: f32) {
     let clamped = ratio.clamp(0.0, 1.5);
-    let _ = Command::new("wpctl")
-        .args([
-            "set-volume",
-            "@DEFAULT_AUDIO_SINK@",
-            &format!("{clamped:.2}"),
-        ])
-        .status()
-        .await;
+    let vol_arg = format!("{clamped:.2}");
+    let _ = crate::run_status_timeout("wpctl", ["set-volume", "@DEFAULT_AUDIO_SINK@", &vol_arg], 2000).await;
 }
 
 async fn is_mpris_playing() -> bool {
@@ -565,38 +597,50 @@ impl RoasdModule for AutomationEngineModule {
                 let st = self.state.read().await;
                 Ok(json!({ "rules": st.rules }))
             }
-            "create_rule" => {
-                let mut rule: AutomationRule = serde_json::from_value(params)?;
-                if rule.id.trim().is_empty() {
-                    rule.id = format!("rule_{}", Uuid::new_v4().simple());
-                }
+            "upsert_rule" => {
+                let raw = params.get("rule").cloned().unwrap_or(params);
+                let rule = parse_forgiving_rule(&raw);
                 let mut st = self.state.write().await;
-                if st.rules.iter().any(|r| r.id == rule.id) {
-                    return Err(ProtoError::Module(format!(
-                        "rule with id '{}' already exists",
-                        rule.id
-                    )));
+                if let Some(existing) = st.rules.iter_mut().find(|r| r.id == rule.id) {
+                    *existing = rule.clone();
+                } else {
+                    st.rules.push(rule.clone());
                 }
-                st.rules.push(rule.clone());
+                st.persist_rules();
+                Ok(json!({ "ok": true, "rule": rule, "rules": st.rules }))
+            }
+            "create_rule" => {
+                let raw = params.get("rule").cloned().unwrap_or(params);
+                let rule = parse_forgiving_rule(&raw);
+                let mut st = self.state.write().await;
+                if let Some(existing) = st.rules.iter_mut().find(|r| r.id == rule.id) {
+                    *existing = rule.clone();
+                } else {
+                    st.rules.push(rule.clone());
+                }
                 st.persist_rules();
                 Ok(serde_json::to_value(rule)?)
             }
             "update_rule" => {
-                let updated: AutomationRule = serde_json::from_value(params)?;
+                let raw = params.get("rule").cloned().unwrap_or(params);
+                let updated = parse_forgiving_rule(&raw);
                 let mut st = self.state.write().await;
                 if let Some(existing) = st.rules.iter_mut().find(|r| r.id == updated.id) {
                     *existing = updated.clone();
                     st.persist_rules();
                     Ok(serde_json::to_value(updated)?)
                 } else {
-                    Err(ProtoError::Module(format!("rule '{}' not found", updated.id)))
+                    Ok(json!({ "ok": false, "reason": "not_found", "id": updated.id }))
                 }
             }
             "delete_rule" => {
-                let id = params
+                let Some(id) = params
                     .get("id")
+                    .or_else(|| params.get("rule_id"))
                     .and_then(|v| v.as_str())
-                    .ok_or_else(|| ProtoError::Module("missing 'id'".into()))?;
+                else {
+                    return Ok(json!({ "ok": false, "deleted": false, "reason": "missing_id" }));
+                };
                 let mut st = self.state.write().await;
                 let before = st.rules.len();
                 st.rules.retain(|r| r.id != id);
@@ -604,24 +648,25 @@ impl RoasdModule for AutomationEngineModule {
                 if deleted {
                     st.persist_rules();
                 }
-                Ok(json!({ "deleted": deleted, "id": id }))
+                Ok(json!({ "ok": deleted, "deleted": deleted, "id": id }))
             }
             "toggle_rule" => {
-                let id = params
+                let Some(id) = params
                     .get("id")
+                    .or_else(|| params.get("rule_id"))
                     .and_then(|v| v.as_str())
-                    .ok_or_else(|| ProtoError::Module("missing 'id'".into()))?;
-                let enabled = params
-                    .get("enabled")
-                    .and_then(|v| v.as_bool())
-                    .ok_or_else(|| ProtoError::Module("missing boolean 'enabled'".into()))?;
+                else {
+                    return Ok(json!({ "ok": false, "reason": "missing_id" }));
+                };
+                let explicit_enabled = params.get("enabled").and_then(|v| v.as_bool());
                 let mut st = self.state.write().await;
                 if let Some(rule) = st.rules.iter_mut().find(|r| r.id == id) {
-                    rule.enabled = enabled;
+                    rule.enabled = explicit_enabled.unwrap_or(!rule.enabled);
+                    let enabled = rule.enabled;
                     st.persist_rules();
-                    Ok(json!({ "id": id, "enabled": enabled }))
+                    Ok(json!({ "ok": true, "id": id, "enabled": enabled }))
                 } else {
-                    Err(ProtoError::Module(format!("rule '{id}' not found")))
+                    Ok(json!({ "ok": false, "reason": "not_found", "id": id }))
                 }
             }
             "trigger_test" => {
@@ -659,6 +704,47 @@ impl RoasdModule for AutomationEngineModule {
             }
             _ => Err(ProtoError::Module(format!("unknown M19 action: {action}"))),
         }
+    }
+}
+
+/// Build an [`AutomationRule`] forgivingly from partial UI JSON payloads with sensible defaults.
+fn parse_forgiving_rule(v: &serde_json::Value) -> AutomationRule {
+    let raw_id = v
+        .get("id")
+        .or_else(|| v.get("rule_id"))
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let id = raw_id
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("rule_{}", Uuid::new_v4().simple()));
+    let trigger = normalize_trigger(
+        v.get("trigger")
+            .and_then(|x| x.as_str())
+            .unwrap_or("incoming_call"),
+    );
+    let action = normalize_action(
+        v.get("action")
+            .and_then(|x| x.as_str())
+            .unwrap_or("duck_audio_and_pause_media"),
+    );
+    let name = v
+        .get("name")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("{trigger} -> {action}"));
+    let enabled = v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(true);
+    let params = v.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    AutomationRule {
+        id,
+        name,
+        enabled,
+        trigger,
+        action,
+        params,
     }
 }
 

@@ -20,7 +20,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -66,12 +65,12 @@ data class MacroDeckButton(
 )
 
 private val DefaultShortcutButtons = listOf(
-    MacroDeckButton("terminal", "Terminal", ">_", "#2563EB", "ptyxis || gnome-terminal || konsole", 0, 0),
-    MacroDeckButton("screenshot", "Ekran Görüntüsü", "EG", "#0891B2", "gnome-screenshot -i", 0, 1),
-    MacroDeckButton("mute_mic", "Mikrofon Sustur", "MK", "#DC2626", "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle", 0, 2),
-    MacroDeckButton("media_toggle", "Oynat / Duraklat", "▶‖", "#7C3AED", "playerctl play-pause", 1, 0),
-    MacroDeckButton("lock_pc", "Ekranı Kilitle", "KL", "#D97706", "loginctl lock-session", 1, 1),
-    MacroDeckButton("files", "Dosyalar", "DS", "#059669", "xdg-open ~", 1, 2),
+    MacroDeckButton("lock_screen", "Ekranı Kilitle", "lock", "#EF4444", "system:lock", 0, 0),
+    MacroDeckButton("mute_mic", "Mikrofon Sustur", "mic_off", "#F97316", "media:mute_mic", 0, 1),
+    MacroDeckButton("screenshot", "Ekran Görüntüsü", "screenshot", "#3B82F6", "system:screenshot", 0, 2),
+    MacroDeckButton("play_pause", "Oynat / Duraklat", "play_pause", "#10B981", "media:play_pause", 1, 0),
+    MacroDeckButton("terminal", "Terminal", "terminal", "#8B5CF6", "shortcut:Ctrl+Alt+t", 1, 1),
+    MacroDeckButton("vol_up", "Ses +5%", "volume_up", "#06B6D4", "media:vol_up", 1, 2),
 )
 
 @Composable
@@ -79,7 +78,6 @@ fun MacroDeckMonitorScreen(
     bridge: FeatureBridge,
     modifier: Modifier = Modifier,
 ) {
-    val incoming by bridge.incomingEvents.collectAsState()
     val haptics = LocalHapticFeedback.current
 
     var stats by remember { mutableStateOf(FedoraSystemStats()) }
@@ -88,37 +86,44 @@ fun MacroDeckMonitorScreen(
     var newLabel by remember { mutableStateOf("") }
     var newCommand by remember { mutableStateOf("") }
 
-    LaunchedEffect(incoming) {
-        val env = incoming ?: return@LaunchedEffect
-        if (env.moduleId != FeatureModuleIds.M11_MACRO_DECK_MONITOR) return@LaunchedEffect
-        val data = env.dataAsJsonObject()
-        when (env.type) {
-            "system_stats" -> {
-                stats = FedoraSystemStats(
-                    cpuPercent = data.optDouble("cpu_percent", 0.0).toFloat(),
-                    ramUsedMb = data.optLong("ram_used_mb", 0L),
-                    ramTotalMb = data.optLong("ram_total_mb", 1L).coerceAtLeast(1L),
-                    diskUsedGb = data.optDouble("disk_used_gb", 0.0).toFloat(),
-                    diskTotalGb = data.optDouble("disk_total_gb", 1.0).toFloat().coerceAtLeast(1f),
-                    cpuTempC = data.optFloatOrNull("cpu_temp_c"),
-                    uptimeSecs = data.optLong("uptime_secs", 0L),
-                    liveReceived = true,
-                )
-            }
-            "macro_deck_layout" -> {
-                val arr = data.optJSONArray("buttons") ?: JSONArray()
-                val parsed = arr.toJsonObjectList().map { obj ->
-                    MacroDeckButton(
-                        id = obj.optString("id"),
-                        label = obj.optString("label"),
-                        icon = obj.optString("icon", "•"),
-                        colorHex = obj.optString("color", "#2563EB"),
-                        command = obj.optString("command"),
-                        row = obj.optInt("row", 0),
-                        col = obj.optInt("col", 0),
+    LaunchedEffect(Unit) {
+        bridge.sendJson(FeatureModuleIds.M11_MACRO_DECK_MONITOR, "macro_deck_layout") {
+            put("buttons", JSONArray())
+        }
+    }
+
+    LaunchedEffect(bridge) {
+        bridge.incomingEvents.collect { env ->
+            if (env.moduleId != FeatureModuleIds.M11_MACRO_DECK_MONITOR) return@collect
+            val data = env.dataAsJsonObject()
+            when (env.type) {
+                "system_stats" -> {
+                    stats = FedoraSystemStats(
+                        cpuPercent = data.optDouble("cpu_percent", 0.0).toFloat(),
+                        ramUsedMb = data.optLong("ram_used_mb", 0L),
+                        ramTotalMb = data.optLong("ram_total_mb", 1L).coerceAtLeast(1L),
+                        diskUsedGb = data.optDouble("disk_used_gb", 0.0).toFloat(),
+                        diskTotalGb = data.optDouble("disk_total_gb", 1.0).toFloat().coerceAtLeast(1f),
+                        cpuTempC = data.optFloatOrNull("cpu_temp_c"),
+                        uptimeSecs = data.optLong("uptime_secs", 0L),
+                        liveReceived = true,
                     )
                 }
-                if (parsed.isNotEmpty()) buttons = parsed
+                "macro_deck_layout" -> {
+                    val arr = data.optJSONArray("buttons") ?: JSONArray()
+                    val parsed = arr.toJsonObjectList().map { obj ->
+                        MacroDeckButton(
+                            id = obj.optString("id"),
+                            label = obj.optString("label"),
+                            icon = obj.optString("icon", "•"),
+                            colorHex = obj.optString("color", "#2563EB"),
+                            command = obj.optString("command"),
+                            row = obj.optInt("row", 0),
+                            col = obj.optInt("col", 0),
+                        )
+                    }
+                    if (parsed.isNotEmpty()) buttons = parsed
+                }
             }
         }
     }

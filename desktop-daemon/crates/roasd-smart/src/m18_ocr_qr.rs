@@ -6,7 +6,6 @@
 //! - Maintains a searchable local scan history ring buffer.
 
 use std::collections::VecDeque;
-use std::process::Stdio;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -17,11 +16,12 @@ use roasd_proto::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::RwLock;
 use tracing::{debug, info};
 use uuid::Uuid;
+
+use crate::{copy_text_to_clipboard, desktop_notify};
 
 const SCAN_HISTORY_CAPACITY: usize = 200;
 
@@ -133,34 +133,7 @@ async fn inject_or_copy(content: &str, should_inject: bool) -> (&'static str, bo
 }
 
 async fn copy_to_clipboard(text: &str) -> std::io::Result<()> {
-    if let Ok(mut child) = Command::new("wl-copy")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(text.as_bytes()).await?;
-            stdin.shutdown().await?;
-        }
-        let status = child.wait().await?;
-        if status.success() {
-            return Ok(());
-        }
-    }
-
-    let mut child = Command::new("xclip")
-        .args(["-selection", "clipboard"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(text.as_bytes()).await?;
-        stdin.shutdown().await?;
-    }
-    let _ = child.wait().await?;
-    Ok(())
+    copy_text_to_clipboard(text).await
 }
 
 #[async_trait]
@@ -223,22 +196,16 @@ impl RoasdModule for OfflineOcrQrModule {
                 }
 
                 let preview: String = content.chars().take(80).collect();
-                let _ = Command::new("notify-send")
-                    .args([
-                        "--app-name",
-                        "Roasd-Mobile",
-                        "--urgency=low",
-                        &format!("Scan Received ({kind})"),
-                        &format!("{preview} [{method}]"),
-                    ])
-                    .status()
-                    .await;
+                desktop_notify("normal", "OCR / QR Alındı", &preview).await;
 
                 let _ = ctx.event_tx.send(DaemonEvent::SystemAlert {
                     severity: "info".into(),
-                    title: format!("OCR/QR Scan ({kind})"),
-                    message: format!("Processed via {method}: {preview}"),
+                    title: format!("OCR / QR Alındı ({kind})"),
+                    message: format!("{preview} [{method}]"),
                 });
+                let _ = ctx
+                    .event_tx
+                    .send(DaemonEvent::ModuleStatusUpdated(self.status().await));
 
                 Ok(None)
             }
@@ -297,52 +264,66 @@ impl RoasdModule for OfflineOcrQrModule {
                 Ok(json!({ "items": items, "total": st.history.len() }))
             }
             "reinject" => {
-                let id_str = params
-                    .get("id")
+                let explicit_text = params
+                    .get("text")
+                    .or_else(|| params.get("content"))
                     .and_then(|v| v.as_str())
-                    .ok_or_else(|| ProtoError::Module("missing 'id'".into()))?;
-                let id = Uuid::parse_str(id_str)
-                    .map_err(|e| ProtoError::Module(format!("invalid scan UUID: {e}")))?;
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let id_opt = params.get("id").and_then(|v| v.as_str());
+
                 let content = {
                     let st = self.state.read().await;
-                    st.history
-                        .iter()
-                        .find(|e| e.id == id)
-                        .map(|e| e.content.clone())
-                        .ok_or_else(|| ProtoError::Module("scan entry not found".into()))?
+                    let from_id = id_opt
+                        .and_then(|s| Uuid::parse_str(s).ok())
+                        .and_then(|id| st.history.iter().find(|e| e.id == id))
+                        .map(|e| e.content.clone());
+                    from_id
+                        .or(explicit_text)
+                        .or_else(|| st.history.front().map(|e| e.content.clone()))
+                };
+
+                let Some(content) = content else {
+                    return Ok(json!({ "ok": false, "injected": false, "reason": "not_found" }));
                 };
                 let (method, injected) = inject_or_copy(&content, true).await;
-                Ok(json!({ "injected": injected, "method": method }))
+                Ok(json!({ "ok": true, "injected": injected, "method": method }))
             }
             "copy_item" => {
-                let id_str = params
-                    .get("id")
+                let explicit_text = params
+                    .get("text")
+                    .or_else(|| params.get("content"))
                     .and_then(|v| v.as_str())
-                    .ok_or_else(|| ProtoError::Module("missing 'id'".into()))?;
-                let id = Uuid::parse_str(id_str)
-                    .map_err(|e| ProtoError::Module(format!("invalid scan UUID: {e}")))?;
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let id_opt = params.get("id").and_then(|v| v.as_str());
                 let content = {
                     let st = self.state.read().await;
-                    st.history
-                        .iter()
-                        .find(|e| e.id == id)
-                        .map(|e| e.content.clone())
-                        .ok_or_else(|| ProtoError::Module("scan entry not found".into()))?
+                    let from_id = id_opt
+                        .and_then(|s| Uuid::parse_str(s).ok())
+                        .and_then(|id| st.history.iter().find(|e| e.id == id))
+                        .map(|e| e.content.clone());
+                    from_id
+                        .or(explicit_text)
+                        .or_else(|| st.history.front().map(|e| e.content.clone()))
+                };
+                let Some(content) = content else {
+                    return Ok(json!({ "ok": false, "copied": false, "reason": "not_found" }));
                 };
                 let ok = copy_to_clipboard(&content).await.is_ok();
-                Ok(json!({ "copied": ok }))
+                Ok(json!({ "ok": ok, "copied": ok }))
             }
             "delete_item" => {
-                let id_str = params
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| ProtoError::Module("missing 'id'".into()))?;
-                let id = Uuid::parse_str(id_str)
-                    .map_err(|e| ProtoError::Module(format!("invalid scan UUID: {e}")))?;
+                let Some(id_str) = params.get("id").and_then(|v| v.as_str()) else {
+                    return Ok(json!({ "ok": false, "deleted": false, "reason": "not_found" }));
+                };
+                let Ok(id) = Uuid::parse_str(id_str) else {
+                    return Ok(json!({ "ok": false, "deleted": false, "reason": "not_found" }));
+                };
                 let mut st = self.state.write().await;
                 let before = st.history.len();
                 st.history.retain(|e| e.id != id);
-                Ok(json!({ "deleted": st.history.len() < before }))
+                Ok(json!({ "ok": true, "deleted": st.history.len() < before }))
             }
             "clear_history" => {
                 let mut st = self.state.write().await;

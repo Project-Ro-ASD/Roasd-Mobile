@@ -19,7 +19,9 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -28,7 +30,6 @@ import com.roasd.mobile.features.bridge.FeatureModuleIds
 import com.roasd.mobile.features.ui.CleanActionButton
 import com.roasd.mobile.features.ui.CleanCard
 import com.roasd.mobile.features.ui.CleanStatusPill
-import java.util.UUID
 
 private fun ProximityZone.friendlyLabel(): String = when (this) {
     ProximityZone.IMMEDIATE -> "Çok yakın"
@@ -45,7 +46,7 @@ fun ProximityLockScreen(
     val context = LocalContext.current
     val controller = remember(context, bridge) { BleProximityBiometric(context, bridge) }
     val state by controller.state.collectAsState()
-    val incoming by bridge.incomingEvents.collectAsState()
+    var awaitingManualChallenge by remember { mutableStateOf(false) }
 
     val blePermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
@@ -55,10 +56,19 @@ fun ProximityLockScreen(
         }
     }
 
-    LaunchedEffect(incoming) {
-        val env = incoming ?: return@LaunchedEffect
-        if (env.moduleId == FeatureModuleIds.M14_BLE_PROXIMITY_LOCK) {
-            runCatching { controller.handleIncomingEnvelope(env.type, env.dataAsJsonObject()) }
+    LaunchedEffect(bridge) {
+        bridge.incomingEvents.collect { env ->
+            if (env.moduleId == FeatureModuleIds.M14_BLE_PROXIMITY_LOCK) {
+                runCatching { controller.handleIncomingEnvelope(env.type, env.dataAsJsonObject()) }
+            }
+        }
+    }
+
+    LaunchedEffect(state.pendingChallengeNonce, awaitingManualChallenge) {
+        val nonce = state.pendingChallengeNonce
+        if (awaitingManualChallenge && !nonce.isNullOrBlank()) {
+            awaitingManualChallenge = false
+            runCatching { controller.promptBiometricUnlock(context, nonce) }
         }
     }
 
@@ -134,8 +144,12 @@ fun ProximityLockScreen(
                     modifier = Modifier.weight(1f),
                     enabled = controller.isBiometricAvailable(),
                     onClick = {
-                        val nonce = activeNonce ?: UUID.randomUUID().toString()
-                        runCatching { controller.promptBiometricUnlock(context, nonce) }
+                        if (activeNonce != null) {
+                            runCatching { controller.promptBiometricUnlock(context, activeNonce) }
+                        } else {
+                            awaitingManualChallenge = true
+                            runCatching { controller.requestUnlockChallenge() }
+                        }
                     },
                 )
                 if (activeNonce != null) {

@@ -24,8 +24,12 @@ import com.roasd.mobile.ui.RoasdNavHost
 import com.roasd.mobile.ui.RoasdViewModel
 import com.roasd.mobile.ui.screens.FeatureTabHooks
 import com.roasd.mobile.ui.theme.RoasdMobileTheme
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.UUID
 
@@ -75,10 +79,12 @@ class MainActivity : FragmentActivity() {
         setContent {
             RoasdMobileTheme {
                 val transportStatus by viewModel.transportStatus.collectAsState()
-                val lastIncoming by viewModel.incomingFeatureEvent.collectAsState()
 
                 val featureBridge = remember {
-                    val incomingFlow = MutableStateFlow<FeatureEnvelope?>(null)
+                    val incomingFlow = MutableSharedFlow<FeatureEnvelope>(
+                        extraBufferCapacity = 64,
+                        onBufferOverflow = BufferOverflow.DROP_OLDEST
+                    )
                     val hostFlow = MutableStateFlow("127.0.0.1")
                     val connectedFlow = MutableStateFlow(false)
                     object : FeatureBridge {
@@ -86,9 +92,12 @@ class MainActivity : FragmentActivity() {
                             viewModel.dispatchFeaturePayload(moduleId, type, jsonData)
                         }
 
-                        override val incomingEvents: StateFlow<FeatureEnvelope?> = incomingFlow.asStateFlow()
+                        override val incomingEvents: SharedFlow<FeatureEnvelope> = incomingFlow.asSharedFlow()
                         override val peerHostAddress: StateFlow<String> = hostFlow.asStateFlow()
                         override val isConnected: StateFlow<Boolean> = connectedFlow.asStateFlow()
+
+                        override fun signWithDeviceKey(message: ByteArray): String? =
+                            viewModel.signWithDeviceKey(message)
 
                         fun updateConnection(connected: Boolean, host: String?) {
                             connectedFlow.value = connected
@@ -96,11 +105,13 @@ class MainActivity : FragmentActivity() {
                         }
 
                         fun pushIncoming(moduleId: String, type: String, jsonData: String) {
-                            incomingFlow.value = FeatureEnvelope(
-                                id = UUID.randomUUID().toString(),
-                                moduleId = moduleId,
-                                type = type,
-                                jsonData = jsonData
+                            incomingFlow.tryEmit(
+                                FeatureEnvelope(
+                                    id = UUID.randomUUID().toString(),
+                                    moduleId = moduleId,
+                                    type = type,
+                                    jsonData = jsonData
+                                )
                             )
                         }
                     }
@@ -109,9 +120,8 @@ class MainActivity : FragmentActivity() {
                 LaunchedEffect(transportStatus.connected, transportStatus.peerHost) {
                     featureBridge.updateConnection(transportStatus.connected, transportStatus.peerHost)
                 }
-                LaunchedEffect(lastIncoming) {
-                    val evt = lastIncoming
-                    if (evt != null) {
+                LaunchedEffect(viewModel) {
+                    viewModel.incomingFeatureEvents.collect { evt ->
                         featureBridge.pushIncoming(evt.moduleId, evt.type, evt.jsonData)
                     }
                 }
@@ -141,6 +151,13 @@ class MainActivity : FragmentActivity() {
                     onPickWebDavFolder = { runCatching { safTreePickerLauncher.launch(null) } }
                 )
             }
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            runCatching { viewModel.syncClipboardOnFocus() }
         }
     }
 

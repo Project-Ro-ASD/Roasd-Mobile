@@ -123,7 +123,19 @@ impl LocalhostTunnelModule {
         }
 
         let listen_host = bind_ip.unwrap_or("0.0.0.0");
-        let listener = TcpListener::bind((listen_host, 0u16)).await?;
+        // Bind within the fixed firewalld-friendly tunnel range (47897..=47910), falling back
+        // to an ephemeral port only if all 14 ports are busy.
+        let mut bound_listener = None;
+        for port in 47897u16..=47910u16 {
+            if let Ok(l) = TcpListener::bind((listen_host, port)).await {
+                bound_listener = Some(l);
+                break;
+            }
+        }
+        let listener = match bound_listener {
+            Some(l) => l,
+            None => TcpListener::bind((listen_host, 0u16)).await?,
+        };
         let public_port = listener.local_addr()?.port();
         let lan_ip = if listen_host == "127.0.0.1" {
             "127.0.0.1".to_string()
@@ -132,7 +144,7 @@ impl LocalhostTunnelModule {
         };
         let session_token = Uuid::new_v4().simple().to_string();
         let base_url = format!("http://{lan_ip}:{public_port}");
-        let preview_url = format!("{base_url}/?roasd_token={session_token}");
+        let preview_url = base_url.clone();
         let display_label = if label.trim().is_empty() {
             format!("localhost:{local_port}")
         } else {
@@ -318,16 +330,16 @@ impl RoasdModule for LocalhostTunnelModule {
                     )))
                 }
                 "list" => {
-                    let first = self
+                    let all_tunnels: Vec<TunnelInfo> = self
                         .state
                         .read()
                         .await
                         .tunnels
                         .values()
-                        .next()
-                        .map(|t| t.info());
-                    if let Some(info) = first {
-                        Ok(Some(Envelope::new(
+                        .map(|t| t.info())
+                        .collect();
+                    for info in all_tunnels {
+                        let _ = ctx.outbound_tx.send(Envelope::new(
                             self.id(),
                             ctx.local_device.device_id.clone(),
                             Payload::TunnelControl {
@@ -336,10 +348,9 @@ impl RoasdModule for LocalhostTunnelModule {
                                 label: info.label,
                                 preview_url: Some(info.preview_url),
                             },
-                        )))
-                    } else {
-                        Ok(None)
+                        ));
                     }
+                    Ok(None)
                 }
                 other => Err(ProtoError::Module(format!(
                     "unsupported TunnelControl action: {other}"
@@ -466,7 +477,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(info.local_port, echo_port);
-        assert!(info.preview_url.contains("roasd_token="));
+        assert_eq!(info.preview_url, info.base_url);
+        assert!(!info.preview_url.contains("roasd_token="));
 
         // Connect through the proxy and verify echoed bytes.
         let mut client = TcpStream::connect(("127.0.0.1", info.public_port))

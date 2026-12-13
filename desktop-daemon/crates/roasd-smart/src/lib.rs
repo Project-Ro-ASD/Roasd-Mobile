@@ -43,7 +43,9 @@ where
     S: AsRef<std::ffi::OsStr>,
 {
     let mut cmd = Command::new(bin);
-    cmd.args(args)
+    cmd.env("LC_ALL", "C")
+        .env("LANG", "C")
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -65,7 +67,9 @@ where
     S: AsRef<std::ffi::OsStr>,
 {
     let mut cmd = Command::new(bin);
-    cmd.args(args)
+    cmd.env("LC_ALL", "C")
+        .env("LANG", "C")
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -81,13 +85,14 @@ pub(crate) async fn desktop_notify(urgency: &str, title: &str, body: &str) {
     let urgency_arg = format!("--urgency={urgency}");
     let _ = run_status_timeout(
         "notify-send",
-        ["--app-name", "Roasd", urgency_arg.as_str(), title, body],
+        ["-a", "Roasd-Mobile", urgency_arg.as_str(), title, body],
         3000,
     )
     .await;
 }
 
-/// Pipes `data` into a clipboard CLI (`wl-copy` / `xclip`) with a hard 2.5s timeout.
+/// Pipes `data` into a detached clipboard CLI (`wl-copy` / `xclip`) without killing the selection
+/// owner on drop (Wayland `wl-copy` must stay alive in background to serve paste requests).
 async fn pipe_to_clipboard_cmd(bin: &str, args: &[&str], data: &[u8]) -> bool {
     use tokio::io::AsyncWriteExt;
 
@@ -96,24 +101,23 @@ async fn pipe_to_clipboard_cmd(bin: &str, args: &[&str], data: &[u8]) -> bool {
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .kill_on_drop(true)
+        .kill_on_drop(false)
         .spawn()
     {
         Ok(c) => c,
         Err(_) => return false,
     };
 
-    let fut = async {
+    let write_fut = async {
         if let Some(mut stdin) = child.stdin.take() {
             stdin.write_all(data).await?;
             stdin.shutdown().await?;
         }
-        let status = child.wait().await?;
-        Ok::<bool, std::io::Error>(status.success())
+        Ok::<(), std::io::Error>(())
     };
 
-    match tokio::time::timeout(Duration::from_millis(2500), fut).await {
-        Ok(Ok(ok)) => ok,
+    match tokio::time::timeout(Duration::from_millis(2000), write_fut).await {
+        Ok(Ok(())) => true,
         _ => {
             let _ = child.kill().await;
             let _ = child.wait().await;

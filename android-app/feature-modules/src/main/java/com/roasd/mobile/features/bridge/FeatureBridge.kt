@@ -1,7 +1,11 @@
 package com.roasd.mobile.features.bridge
 
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
@@ -68,8 +72,20 @@ interface FeatureBridge {
 
     /**
      * Stream of incoming envelopes dispatched by Fedora `roasd-daemon` for M06..M19.
+     *
+     * Hot, buffered (64, DROP_OLDEST) multi-subscriber stream: every collector receives EVERY
+     * envelope, so high-frequency telemetry (`system_stats`, `battery_telemetry`) can never
+     * overwrite a `mixer_snapshot` or `macro_deck_layout` as a single-slot StateFlow would.
+     * Collect with `LaunchedEffect(bridge) { bridge.incomingEvents.collect { env -> ... } }`.
      */
-    val incomingEvents: StateFlow<FeatureEnvelope?>
+    val incomingEvents: SharedFlow<FeatureEnvelope>
+
+    /**
+     * Signs [message] with this phone's persistent Ed25519 device identity key and returns the
+     * standard Base64 signature, or `null` when no identity is available (previews/tests).
+     * Used by M14 to answer `roasd-unlock:<nonce>` challenges verifiable by the daemon.
+     */
+    fun signWithDeviceKey(message: ByteArray): String? = null
 
     /**
      * Currently connected Fedora host IP/hostname (e.g. `192.168.1.42` or `127.0.0.1` over ADB).
@@ -100,8 +116,11 @@ class InMemoryFeatureBridge(
     initialHost: String = "127.0.0.1",
     initialConnected: Boolean = false,
 ) : FeatureBridge {
-    private val _incoming = MutableStateFlow<FeatureEnvelope?>(null)
-    override val incomingEvents: StateFlow<FeatureEnvelope?> = _incoming.asStateFlow()
+    private val _incoming = MutableSharedFlow<FeatureEnvelope>(
+        extraBufferCapacity = 64,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    override val incomingEvents: SharedFlow<FeatureEnvelope> = _incoming.asSharedFlow()
 
     private val _host = MutableStateFlow(initialHost)
     override val peerHostAddress: StateFlow<String> = _host.asStateFlow()
@@ -116,7 +135,7 @@ class InMemoryFeatureBridge(
     }
 
     fun emitIncoming(envelope: FeatureEnvelope) {
-        _incoming.value = envelope
+        _incoming.tryEmit(envelope)
     }
 
     fun setConnection(connected: Boolean, host: String = _host.value) {

@@ -10,21 +10,23 @@ export function renderFilesView(state: AppState): string {
           <h2>${icon('upload', 18)} Dosya Gönder ve Aktarımlar</h2>
           <p class="card-subtitle">Bilgisayar ve telefon arasında hızlı dosya paylaşımı</p>
         </div>
+        <button class="small outline" data-action="transfer-open-dir">
+          ${icon('files', 14)} Klasörü Aç
+        </button>
       </div>
 
       <form class="inline-form" data-form="transfer-send">
         <input
           type="text"
           name="relativePath"
-          placeholder="Dosya yolu girin (ör. ~/Belgeler/rapor.pdf)"
+          placeholder="Telefona gönderilecek dosya yolu (ör. ~/Belgeler/rapor.pdf)"
           required
         />
-        <select name="direction" aria-label="Aktarım Yönü">
-          <option value="pc_to_phone">Telefona</option>
-          <option value="phone_to_pc">Bilgisayara</option>
-        </select>
-        <button type="submit">Gönder</button>
+        <button type="submit">Telefona Gönder</button>
       </form>
+      <p class="helper-note">
+        Telefondan gönderilen dosyalar otomatik olarak aşağıda görünür ve indirme klasöründe açılır.
+      </p>
 
       ${
         state.transfers.length === 0
@@ -57,6 +59,18 @@ export function renderFilesView(state: AppState): string {
                         }
                       </div>
                       <div class="item-actions">
+                        ${
+                          tr.status === 'completed'
+                            ? `<button
+                                 class="small outline"
+                                 data-action="transfer-open-file"
+                                 data-id="${escapeHtml(tr.id)}"
+                                 data-path="${escapeHtml(tr.localPath ?? '')}"
+                               >
+                                 ${icon('external', 13)} Klasörü Aç
+                               </button>`
+                            : ''
+                        }
                         <button
                           class="small ghost"
                           data-action="transfer-cancel"
@@ -83,28 +97,49 @@ export function renderFilesView(state: AppState): string {
           </div>
         </div>
 
-        <div class="item-list">
-          ${state.dropZones
-            .map(
-              (zone) => `
-              <div class="setting-row">
-                <div class="setting-label">
-                  <strong>${escapeHtml(zone.name)}</strong>
-                  <small>${escapeHtml(zone.localPath)}</small>
-                </div>
-                <input
-                  type="checkbox"
-                  role="switch"
-                  aria-label="${escapeHtml(zone.name)}"
-                  data-action="zone-toggle"
-                  data-id="${escapeHtml(zone.id)}"
-                  ${zone.watching ? 'checked' : ''}
-                />
-              </div>
-            `,
-            )
-            .join('')}
-        </div>
+        ${
+          state.dropZones.length === 0
+            ? `<p class="empty-note">Henüz eşitlenen klasör yok.</p>`
+            : `<div class="item-list">
+                ${state.dropZones
+                  .map(
+                    (zone) => `
+                    <div class="setting-row">
+                      <div class="setting-label">
+                        <strong>${escapeHtml(zone.name)}</strong>
+                        <small>${escapeHtml(zone.localPath)}</small>
+                      </div>
+                      <div class="item-actions">
+                        <button
+                          class="small outline"
+                          data-action="zone-open"
+                          data-zone="${escapeHtml(zone.name)}"
+                        >
+                          Klasörü Aç
+                        </button>
+                        <input
+                          type="checkbox"
+                          role="switch"
+                          aria-label="${escapeHtml(zone.name)}"
+                          data-action="zone-toggle"
+                          data-zone="${escapeHtml(zone.name)}"
+                          ${zone.watching ? 'checked' : ''}
+                        />
+                        <button
+                          class="small ghost"
+                          data-action="zone-remove"
+                          data-zone="${escapeHtml(zone.name)}"
+                          aria-label="Klasörü Kaldır"
+                        >
+                          ${icon('trash', 14)}
+                        </button>
+                      </div>
+                    </div>
+                  `,
+                  )
+                  .join('')}
+              </div>`
+        }
 
         <details class="subtle-disclosure">
           <summary>Klasör Ekle</summary>

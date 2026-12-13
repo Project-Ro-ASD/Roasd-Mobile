@@ -52,36 +52,44 @@ data class AutomationState(
 
 val DefaultAutomationRules: List<LocalAutomationRule> = listOf(
     LocalAutomationRule(
-        id = "call_audio_duck",
+        id = "rule_call_duck_audio",
         name = "Çağrı Gelince Bilgisayar Sesini %15'e Kıs",
         enabled = true,
-        trigger = "phone_call_started",
-        action = "duck_pipewire_audio",
-        paramsJson = """{"duck_volume":0.15,"pause_mpris":true}""",
+        trigger = "incoming_call",
+        action = "duck_audio_and_pause_media",
+        paramsJson = """{"volume_percent":15,"pause_mpris":true}""",
     ),
     LocalAutomationRule(
-        id = "call_audio_restore",
+        id = "rule_call_restore_audio",
         name = "Çağrı Bitince Bilgisayar Sesini Geri Yükle",
         enabled = true,
-        trigger = "phone_call_ended",
-        action = "restore_pipewire_audio",
+        trigger = "call_ended",
+        action = "restore_audio_and_resume_media",
         paramsJson = """{"resume_mpris":true}""",
     ),
     LocalAutomationRule(
-        id = "fullscreen_dnd",
-        name = "Bilgisayar Tam Ekrandayken Rahatsız Etme Aç",
+        id = "rule_fullscreen_dnd_on",
+        name = "Bilgisayar Tam Ekrandayken Sessiz Modu Aç",
         enabled = true,
-        trigger = "fedora_fullscreen_entered",
-        action = "enable_phone_dnd",
-        paramsJson = """{}""",
+        trigger = "fullscreen_entered",
+        action = "set_phone_dnd",
+        paramsJson = """{"enabled":true}""",
     ),
     LocalAutomationRule(
-        id = "connected_dropzone",
-        name = "Bağlantı Kurulunca Klasör Eşitlemeyi Başlat",
+        id = "rule_fullscreen_dnd_off",
+        name = "Tam Ekrandan Çıkınca Sessiz Modu Kapat",
         enabled = true,
+        trigger = "fullscreen_exited",
+        action = "set_phone_dnd",
+        paramsJson = """{"enabled":false}""",
+    ),
+    LocalAutomationRule(
+        id = "rule_device_connected_cmd",
+        name = "Bağlantı Kurulunca Bildirim Gönder",
+        enabled = false,
         trigger = "device_connected",
-        action = "sync_drop_zone",
-        paramsJson = """{}""",
+        action = "run_command",
+        paramsJson = """{"command":"notify-send 'Roasd-Mobile' 'Telefon bağlandı'"}""",
     ),
 )
 
@@ -158,7 +166,12 @@ class AutomationTriggersManager(
                 if (prev == false && connected) {
                     fireMatchingTrigger(
                         trigger = "device_connected",
-                        summary = "Telefon bilgisayara bağlandı — otomatik eşitleme tetiklendi",
+                        summary = "Telefon bilgisayara bağlandı",
+                    )
+                } else if (prev == true && !connected) {
+                    fireMatchingTrigger(
+                        trigger = "device_disconnected",
+                        summary = "Bilgisayar bağlantısı kesildi",
                     )
                 }
             }
@@ -251,7 +264,7 @@ class AutomationTriggersManager(
 
     fun simulateCallAudioDuckTest() {
         fireMatchingTrigger(
-            trigger = "phone_call_started",
+            trigger = "incoming_call",
             summary = "Çağrı algılandı — bilgisayar sesi %15'e kısılıyor",
         )
     }
@@ -262,12 +275,12 @@ class AutomationTriggersManager(
         _state.value = _state.value.copy(inPhoneCall = isInCall)
         if (isInCall) {
             fireMatchingTrigger(
-                trigger = "phone_call_started",
+                trigger = "incoming_call",
                 summary = "Çağrı aktif — bilgisayar sesi %15'e kısıldı",
             )
         } else {
             fireMatchingTrigger(
-                trigger = "phone_call_ended",
+                trigger = "call_ended",
                 summary = "Çağrı sonlandı — bilgisayar sesi geri yüklendi",
             )
         }
