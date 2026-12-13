@@ -97,10 +97,29 @@ class M01TransportManager(
     companion object {
         val ROASD_RFCOMM_UUID: UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
         private const val CONNECT_TIMEOUT_MS = 2500
-        private const val HEARTBEAT_INTERVAL_MS = 5000L
-        private const val HEARTBEAT_TIMEOUT_MS = 12000L
+        private const val HEARTBEAT_INTERVAL_MS = 6000L
+        private const val HEARTBEAT_TIMEOUT_MS = 35000L
         private const val MAX_RTT_SAMPLES = 20
+        private const val PREFS_NAME = "roasd_transport_prefs"
+        private const val KEY_LAST_HOST = "last_host"
+        private const val KEY_LAST_PORT = "last_port"
     }
+
+    private val prefs by lazy {
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    }
+
+    private fun saveLastConnectedHost(host: String, port: Int) {
+        if (host.isBlank() || host == "127.0.0.1" || host == "localhost") return
+        runCatching {
+            prefs.edit().putString(KEY_LAST_HOST, host.trim()).putInt(KEY_LAST_PORT, port).apply()
+        }
+    }
+
+    fun getLastConnectedHost(): Pair<String, Int>? = runCatching {
+        val host = prefs.getString(KEY_LAST_HOST, null)?.trim()
+        if (host.isNullOrBlank()) null else host to prefs.getInt(KEY_LAST_PORT, RoasdPorts.CONTROL_TLS_TCP)
+    }.getOrNull()
 
     private val _status = MutableStateFlow(TransportStatus())
     val status: StateFlow<TransportStatus> = _status.asStateFlow()
@@ -178,6 +197,9 @@ class M01TransportManager(
                 output = socket.getOutputStream(),
                 closable = socket
             )
+            if (transport == TransportKind.WifiLan) {
+                saveLastConnectedHost(host.trim(), port)
+            }
             attachChannel(channel)
             true
         } catch (_: Exception) {
@@ -267,7 +289,13 @@ class M01TransportManager(
                 when (candidate) {
                     TransportKind.WifiLan -> {
                         val peer = peersMap.values.maxByOrNull { it.lastSeenMs }
-                        peer != null && connectTcp(peer.host, peer.port, TransportKind.WifiLan)
+                        val connectedPeer = peer != null && connectTcp(peer.host, peer.port, TransportKind.WifiLan)
+                        if (connectedPeer) {
+                            true
+                        } else {
+                            val last = getLastConnectedHost()
+                            last != null && connectTcp(last.first, last.second, TransportKind.WifiLan)
+                        }
                     }
                     TransportKind.UsbAdb -> connectUsbAdb()
                     TransportKind.BluetoothRfcomm -> connectBluetoothRfcomm()
@@ -401,14 +429,22 @@ class M01TransportManager(
         scope.launch(Dispatchers.IO) {
             runCatching {
                 val info = localDeviceProvider()
-                val beacon = DiscoveryBeacon(
-                    deviceId = info.deviceId,
-                    name = info.name,
-                    os = info.os,
-                    port = RoasdPorts.CONTROL_TLS_TCP,
-                    fingerprint = info.fingerprint
-                )
-                val bytes = RoasdJson.codec.encodeToString(beacon).toByteArray(Charsets.UTF_8)
+                val deviceJson = org.json.JSONObject().apply {
+                    put("device_id", info.deviceId)
+                    put("name", info.name)
+                    put("os", info.os)
+                    put("model", info.model)
+                    put("public_key_b64", info.publicKeyB64)
+                    put("fingerprint", info.fingerprint)
+                    put("protocol_version", info.protocolVersion)
+                }
+                val beaconJson = org.json.JSONObject().apply {
+                    put("magic", "ROASD_DISCOVERY_V1")
+                    put("device", deviceJson)
+                    put("control_port", RoasdPorts.CONTROL_TLS_TCP)
+                    put("sent_unix_ms", System.currentTimeMillis())
+                }.toString()
+                val bytes = beaconJson.toByteArray(Charsets.UTF_8)
                 DatagramSocket().use { sock ->
                     sock.broadcast = true
                     val packet = DatagramPacket(
@@ -454,6 +490,7 @@ class M01TransportManager(
             try {
                 while (isActive && activeConnection === channel) {
                     val frame = FrameCodec.readFrom(channel.input)
+                    lastPongAtMs = System.currentTimeMillis()
                     if (frame.kind == com.roasd.mobile.core.FrameKind.JsonEnvelope) {
                         val envelope = runCatching { FrameCodec.toEnvelope(frame) }.getOrNull()
                         if (envelope != null) {
@@ -576,9 +613,23 @@ class M01TransportManager(
                         val senderIp = packet.address?.hostAddress ?: continue
                         val localId = localDeviceProvider().deviceId
                         runCatching {
-                            val beacon = RoasdJson.codec.decodeFromString(DiscoveryBeacon.serializer(), raw)
-                            if (beacon.deviceId != localId) {
-                                registerDiscoveredPeer(
+                            val json = org.json.JSONObject(raw)
+                            val peer = if (json.optString("magic") == "ROASD_DISCOVERY_V1" && json.has("device")) {
+                                val dev = json.getJSONObject("device")
+                                val devId = dev.optString("device_id")
+                                if (devId.isNotBlank() && devId != localId) {
+                                    DiscoveredPeer(
+                                        deviceId = devId,
+                                        name = dev.optString("name", "Fedora Bilgisayar"),
+                                        host = senderIp,
+                                        port = json.optInt("control_port", RoasdPorts.CONTROL_TLS_TCP),
+                                        fingerprint = dev.optString("fingerprint", ""),
+                                        source = "udp"
+                                    )
+                                } else null
+                            } else {
+                                val beacon = RoasdJson.codec.decodeFromString(DiscoveryBeacon.serializer(), raw)
+                                if (beacon.deviceId != localId) {
                                     DiscoveredPeer(
                                         deviceId = beacon.deviceId,
                                         name = beacon.name,
@@ -587,7 +638,10 @@ class M01TransportManager(
                                         fingerprint = beacon.fingerprint,
                                         source = "udp"
                                     )
-                                )
+                                } else null
+                            }
+                            if (peer != null) {
+                                registerDiscoveredPeer(peer)
                             }
                         }
                     } catch (_: java.net.SocketTimeoutException) {

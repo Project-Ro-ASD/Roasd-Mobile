@@ -43,85 +43,87 @@ fun PairingDiagnosticsScreen(
     onScanNetwork: () -> Unit,
     onRemoveTrustedPeer: (String) -> Unit
 ) {
+    var showManualIp by remember { mutableStateOf(false) }
     var hostInput by remember { mutableStateOf(transportStatus.peerHost ?: "192.168.1.106") }
-    var qrInput by remember { mutableStateOf("") }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // 1. Direct Wireless Connection
+        // 1. Automatic 1-Tap Nearby Computers (Zero QR copy/paste!)
         item {
             OatCard {
-                Text(
-                    text = "Bilgisayara Bağlan",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "Bilgisayarınızın yerel IP adresini yazın veya ağda otomatik arayın.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Spacer(modifier = Modifier.height(12.dp))
-                OutlinedTextField(
-                    value = hostInput,
-                    onValueChange = { hostInput = it },
-                    label = { Text("Bilgisayar IP Adresi") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Spacer(modifier = Modifier.height(10.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Button(
-                        onClick = {
-                            if (hostInput.isNotBlank()) {
-                                onConnectHost(hostInput.trim(), RoasdPorts.CONTROL_TLS_TCP)
-                            }
-                        },
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(10.dp)
-                    ) {
-                        Text("Bağlan")
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Yakındaki Bilgisayarlar",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "Aynı Wi-Fi ağındaki bilgisayarlar otomatik listelenir.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
-                    OutlinedButton(
-                        onClick = onScanNetwork,
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(10.dp)
-                    ) {
-                        Text("Ağı Tara")
+                    TextButton(onClick = onScanNetwork) {
+                        Text("Yenile")
                     }
                 }
 
-                if (transportStatus.discoveredPeers.isNotEmpty()) {
-                    Spacer(modifier = Modifier.height(12.dp))
+                Spacer(modifier = Modifier.height(10.dp))
+
+                if (transportStatus.discoveredPeers.isEmpty()) {
                     Text(
-                        text = "Bulunan Bilgisayarlar",
-                        style = MaterialTheme.typography.labelMedium,
+                        text = "Henüz bilgisayar görünmedi. Bilgisayarınızda Roasd açıkken Yenile'ye dokunun.",
+                        style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    transportStatus.discoveredPeers.forEach { peer ->
-                        HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Button(
+                        onClick = onScanNetwork,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text("Bilgisayar Ara")
+                    }
+                } else {
+                    transportStatus.discoveredPeers.forEachIndexed { idx, peer ->
+                        if (idx > 0) {
+                            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+                        }
+                        val isThisConnected = transportStatus.connected && transportStatus.peerHost == peer.host
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
-                                Text(peer.name, style = MaterialTheme.typography.bodyMedium)
                                 Text(
-                                    peer.host,
+                                    text = peer.name,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Text(
+                                    text = peer.host,
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
-                            TextButton(onClick = { onConnectHost(peer.host, peer.port) }) {
-                                Text("Seç")
+                            if (isThisConnected) {
+                                StatusDotPill(label = "Bağlı", active = true)
+                            } else {
+                                Button(
+                                    onClick = { onConnectHost(peer.host, peer.port) },
+                                    shape = RoundedCornerShape(10.dp)
+                                ) {
+                                    Text("Bağlan")
+                                }
                             }
                         }
                     }
@@ -129,11 +131,11 @@ fun PairingDiagnosticsScreen(
             }
         }
 
-        // 2. Connection Preference
+        // 2. Connection Type Preference
         item {
             OatCard {
                 Text(
-                    text = "Bağlantı Türü",
+                    text = "Bağlantı Yöntemi",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold
                 )
@@ -161,40 +163,52 @@ fun PairingDiagnosticsScreen(
             }
         }
 
-        // 3. QR Pairing
+        // 3. Optional Manual IP (collapsed by default — only needed on isolated networks)
         item {
             OatCard {
-                Text(
-                    text = "QR Kod ile Eşleştir",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "Bilgisayar ekranındaki QR kod bağlantısını yapıştırın.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Spacer(modifier = Modifier.height(10.dp))
-                OutlinedTextField(
-                    value = qrInput,
-                    onValueChange = { qrInput = it },
-                    placeholder = { Text("Eşleştirme kodu...") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                Button(
-                    onClick = {
-                        if (qrInput.isNotBlank()) {
-                            onPairFromQr(qrInput.trim())
-                            qrInput = ""
-                        }
-                    },
+                Row(
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(10.dp)
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Eşleştir")
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Manuel IP ile Bağlan",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "Otomatik keşif engelli ağlarda doğrudan bağlanın.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    TextButton(onClick = { showManualIp = !showManualIp }) {
+                        Text(if (showManualIp) "Gizle" else "Aç")
+                    }
+                }
+
+                if (showManualIp) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    OutlinedTextField(
+                        value = hostInput,
+                        onValueChange = { hostInput = it },
+                        label = { Text("Bilgisayar IP Adresi") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    OutlinedButton(
+                        onClick = {
+                            if (hostInput.isNotBlank()) {
+                                onConnectHost(hostInput.trim(), RoasdPorts.CONTROL_TLS_TCP)
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("IP ile Bağlan")
+                    }
                 }
 
                 if (pairingState.trustedPeers.isNotEmpty()) {

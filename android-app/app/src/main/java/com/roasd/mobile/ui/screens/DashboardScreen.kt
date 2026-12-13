@@ -21,6 +21,7 @@ import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material3.Button
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -40,6 +41,8 @@ fun DashboardScreen(
     transportStatus: TransportStatus,
     webDavRunning: Boolean,
     onPickFileToSend: () -> Unit,
+    onConnectPeer: (String, Int) -> Unit,
+    onScanNetwork: () -> Unit,
     onOpenConnect: () -> Unit,
     onOpenTransfer: () -> Unit,
     onOpenTool: (String) -> Unit
@@ -49,7 +52,7 @@ fun DashboardScreen(
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // 1. Single clean connection card
+        // 1. Single clean connection card with instant 1-tap connect for discovered PCs
         item {
             OatCard {
                 Row(
@@ -61,8 +64,10 @@ fun DashboardScreen(
                         Text(
                             text = if (transportStatus.connected) {
                                 transportStatus.peerDevice?.name ?: "Bilgisayara Bağlı"
+                            } else if (transportStatus.discoveredPeers.isNotEmpty()) {
+                                transportStatus.discoveredPeers.first().name
                             } else {
-                                "Bilgisayar Bekleniyor"
+                                "Bilgisayar Aranıyor..."
                             },
                             style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.SemiBold
@@ -76,43 +81,84 @@ fun DashboardScreen(
                                     TransportKind.BluetoothRfcomm, TransportKind.BluetoothBle -> "Bluetooth ile bağlı"
                                 }
                                 "$via · ${transportStatus.peerHost.orEmpty()}"
+                            } else if (transportStatus.discoveredPeers.isNotEmpty()) {
+                                "Ağda bulundu · ${transportStatus.discoveredPeers.first().host}"
                             } else {
-                                "Aynı Wi-Fi ağındaki bilgisayarınıza tek dokunuşla bağlanın."
+                                "Aynı Wi-Fi ağındaki bilgisayarınız otomatik görünür."
                             },
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                     StatusDotPill(
-                        label = if (transportStatus.connected) "Bağlı" else "Hazır",
-                        active = transportStatus.connected
+                        label = if (transportStatus.connected) "Bağlı"
+                        else if (transportStatus.discoveredPeers.isNotEmpty()) "Bulundu"
+                        else "Aranıyor",
+                        active = transportStatus.connected || transportStatus.discoveredPeers.isNotEmpty()
                     )
                 }
 
                 Spacer(modifier = Modifier.height(14.dp))
 
+                val firstPeer = transportStatus.discoveredPeers.firstOrNull()
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Button(
-                        onClick = if (transportStatus.connected) onPickFileToSend else onOpenConnect,
+                        onClick = {
+                            when {
+                                transportStatus.connected -> onPickFileToSend()
+                                firstPeer != null -> onConnectPeer(firstPeer.host, firstPeer.port)
+                                else -> onScanNetwork()
+                            }
+                        },
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(12.dp)
                     ) {
-                        Text(if (transportStatus.connected) "Dosya Gönder" else "Bilgisayara Bağlan")
+                        Text(
+                            when {
+                                transportStatus.connected -> "Dosya Gönder"
+                                firstPeer != null -> "Tek Dokunuşla Bağlan"
+                                else -> "Ağı Tara"
+                            }
+                        )
                     }
                     OutlinedButton(
                         onClick = onOpenConnect,
                         shape = RoundedCornerShape(12.dp)
                     ) {
-                        Text(if (transportStatus.connected) "Ayarlar" else "QR / IP")
+                        Text(if (transportStatus.connected) "Ayarlar" else "Diğer")
+                    }
+                }
+
+                // If multiple PCs are nearby and not yet connected, show 1-tap rows
+                if (!transportStatus.connected && transportStatus.discoveredPeers.size > 1) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    transportStatus.discoveredPeers.drop(1).take(3).forEach { peer ->
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(peer.name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                Text(peer.host, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            OutlinedButton(
+                                onClick = { onConnectPeer(peer.host, peer.port) },
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Text("Bağlan")
+                            }
+                        }
                     }
                 }
             }
         }
 
-        // 2. Quick Actions 2x2 grid
+        // 2. Quick Actions grid
         item {
             Text(
                 text = "Hızlı İşlemler",
@@ -127,17 +173,17 @@ fun DashboardScreen(
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     QuickTile(
+                        title = "Touchpad",
+                        subtitle = "Fare ve sunum",
+                        icon = Icons.Rounded.TouchApp,
+                        onClick = { onOpenTool("touchpad") },
+                        modifier = Modifier.weight(1f)
+                    )
+                    QuickTile(
                         title = "Dosya Gönder",
                         subtitle = "Hızlı aktarım",
                         icon = Icons.Rounded.UploadFile,
                         onClick = onPickFileToSend,
-                        modifier = Modifier.weight(1f)
-                    )
-                    QuickTile(
-                        title = "Pano",
-                        subtitle = "Metin ve görsel",
-                        icon = Icons.Rounded.ContentPaste,
-                        onClick = onOpenTransfer,
                         modifier = Modifier.weight(1f)
                     )
                 }
@@ -153,10 +199,10 @@ fun DashboardScreen(
                         modifier = Modifier.weight(1f)
                     )
                     QuickTile(
-                        title = "Touchpad",
-                        subtitle = "Fare ve sunum",
-                        icon = Icons.Rounded.TouchApp,
-                        onClick = { onOpenTool("touchpad") },
+                        title = "Pano",
+                        subtitle = "Metin ve görsel",
+                        icon = Icons.Rounded.ContentPaste,
+                        onClick = onOpenTransfer,
                         modifier = Modifier.weight(1f)
                     )
                 }

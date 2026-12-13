@@ -1256,7 +1256,7 @@ async fn run_udp_discovery_loop(
 
     let broadcast_target = SocketAddr::from(([255, 255, 255, 255], ports::DISCOVERY_UDP));
     let mut recv_buf = vec![0u8; 4096];
-    let mut announce_tick = tokio::time::interval(Duration::from_secs(10));
+    let mut announce_tick = tokio::time::interval(Duration::from_secs(3));
 
     loop {
         tokio::select! {
@@ -1360,6 +1360,7 @@ async fn handle_tcp_connection(
     ctx: ModuleContext,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    let _ = stream.set_nodelay(true);
     let (mut reader, mut writer) = stream.into_split();
     let mut outbound_rx = ctx.outbound_tx.subscribe();
     let inferred_transport = if remote_addr.ip().is_loopback() {
@@ -1368,118 +1369,149 @@ async fn handle_tcp_connection(
         TransportKind::WifiLan
     };
 
-    // Greet peer immediately with our DeviceInfo.
+    // Dedicated writer channel + task so `Frame::read_from(&mut reader)` is NEVER cancelled
+    // mid-frame by `tokio::select!` when outbound messages (like M11 SystemStats) arrive.
+    let (write_tx, mut write_rx) = tokio::sync::mpsc::channel::<Frame>(256);
+
+    // Queue immediate Hello greeting.
     let hello = Envelope::new(
         ModuleId::M01MultiTransport,
         ctx.local_device.device_id.clone(),
         Payload::Hello(ctx.local_device.clone()),
     );
     if let Ok(frame) = Frame::from_envelope(&hello) {
-        if let Err(err) = frame.write_to(&mut writer).await {
-            warn!(%remote_addr, "Failed to write initial Hello frame: {err}");
-            return;
-        }
+        let _ = write_tx.send(frame).await;
     }
+
+    let mut writer_shutdown = shutdown_rx.clone();
+    let writer_handle = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                res = writer_shutdown.changed() => {
+                    if res.is_err() || *writer_shutdown.borrow() {
+                        break;
+                    }
+                }
+                maybe_frame = write_rx.recv() => {
+                    match maybe_frame {
+                        Some(frame) => {
+                            if let Err(err) = frame.write_to(&mut writer).await {
+                                debug!(%remote_addr, "TCP direct write failed: {err}");
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                out_res = outbound_rx.recv() => {
+                    match out_res {
+                        Ok(env) => {
+                            if let Ok(frame) = Frame::from_envelope(&env) {
+                                if let Err(err) = frame.write_to(&mut writer).await {
+                                    debug!(%remote_addr, "TCP broadcast write failed: {err}");
+                                    break;
+                                }
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            warn!(%remote_addr, skipped, "TCP outbound stream lagged");
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    });
 
     let mut connected_peer: Option<(String, u64)> = None;
 
+    // Dedicated reader loop: only `Frame::read_from` and shutdown share this select,
+    // guaranteeing cancellation-safety for all incoming frames.
     loop {
-        tokio::select! {
+        let frame_res = tokio::select! {
             res = shutdown_rx.changed() => {
                 if res.is_err() || *shutdown_rx.borrow() {
                     break;
                 }
+                continue;
             }
-            frame_res = Frame::read_from(&mut reader) => {
-                match frame_res {
-                    Ok(frame) => {
-                        if frame.kind == FrameKind::JsonEnvelope {
-                            match frame.into_envelope() {
-                                Ok(env) => {
-                                    match &env.payload {
-                                        Payload::Hello(dev) => {
-                                            let (conn_id, latency_ms) = {
-                                                let mut guard = state.write().await;
-                                                let cid = guard.mark_peer_connected(
-                                                    dev.clone(),
-                                                    Some(remote_addr.ip().to_string()),
-                                                    ports::CONTROL_TLS_TCP,
-                                                    inferred_transport,
-                                                );
-                                                (cid, guard.heartbeat.metrics().rtt_ms)
-                                            };
-                                            connected_peer = Some((dev.device_id.clone(), conn_id));
-                                            let _ = ctx.event_tx.send(DaemonEvent::TransportChanged {
-                                                transport: inferred_transport,
-                                                peer_id: Some(dev.device_id.clone()),
-                                                latency_ms,
-                                            });
-                                        }
-                                        Payload::Ping { seq, sent_unix_ms } => {
-                                            let pong = Envelope::new(
-                                                ModuleId::M01MultiTransport,
-                                                ctx.local_device.device_id.clone(),
-                                                Payload::Pong {
-                                                    seq: *seq,
-                                                    sent_unix_ms: *sent_unix_ms,
-                                                    recv_unix_ms: Utc::now().timestamp_millis(),
-                                                },
-                                            );
-                                            if let Ok(pong_frame) = Frame::from_envelope(&pong) {
-                                                let _ = pong_frame.write_to(&mut writer).await;
-                                            }
-                                        }
-                                        Payload::Pong { seq, sent_unix_ms, .. } => {
-                                            let now_ms = Utc::now().timestamp_millis();
-                                            let mut guard = state.write().await;
-                                            let rtt = guard.heartbeat.record_pong(*seq, *sent_unix_ms, now_ms);
-                                            if let Some(h) = guard.health.get_mut(&inferred_transport) {
-                                                h.available = true;
-                                                h.consecutive_failures = 0;
-                                                h.last_rtt_ms = Some(rtt);
-                                                h.last_checked = Some(Utc::now());
-                                            }
-                                            if let Some((ref pid, _)) = connected_peer {
-                                                if let Some(peer) = guard.peers.get_mut(pid) {
-                                                    peer.rtt_ms = Some(rtt);
-                                                    peer.last_seen = Utc::now();
-                                                }
-                                            }
-                                        }
-                                        _ => {}
+            res = Frame::read_from(&mut reader) => res,
+        };
+
+        match frame_res {
+            Ok(frame) => {
+                if frame.kind == FrameKind::JsonEnvelope {
+                    match frame.into_envelope() {
+                        Ok(env) => {
+                            match &env.payload {
+                                Payload::Hello(dev) => {
+                                    let (conn_id, latency_ms) = {
+                                        let mut guard = state.write().await;
+                                        let cid = guard.mark_peer_connected(
+                                            dev.clone(),
+                                            Some(remote_addr.ip().to_string()),
+                                            ports::CONTROL_TLS_TCP,
+                                            inferred_transport,
+                                        );
+                                        (cid, guard.heartbeat.metrics().rtt_ms)
+                                    };
+                                    connected_peer = Some((dev.device_id.clone(), conn_id));
+                                    let _ = ctx.event_tx.send(DaemonEvent::TransportChanged {
+                                        transport: inferred_transport,
+                                        peer_id: Some(dev.device_id.clone()),
+                                        latency_ms,
+                                    });
+                                }
+                                Payload::Ping { seq, sent_unix_ms } => {
+                                    let pong = Envelope::new(
+                                        ModuleId::M01MultiTransport,
+                                        ctx.local_device.device_id.clone(),
+                                        Payload::Pong {
+                                            seq: *seq,
+                                            sent_unix_ms: *sent_unix_ms,
+                                            recv_unix_ms: Utc::now().timestamp_millis(),
+                                        },
+                                    );
+                                    if let Ok(pong_frame) = Frame::from_envelope(&pong) {
+                                        let _ = write_tx.try_send(pong_frame);
                                     }
-                                    let _ = ctx.event_tx.send(DaemonEvent::IncomingEnvelope(env));
                                 }
-                                Err(err) => {
-                                    warn!(%remote_addr, "Malformed JSON envelope: {err}");
+                                Payload::Pong { seq, sent_unix_ms, .. } => {
+                                    let now_ms = Utc::now().timestamp_millis();
+                                    let mut guard = state.write().await;
+                                    let rtt = guard.heartbeat.record_pong(*seq, *sent_unix_ms, now_ms);
+                                    if let Some(h) = guard.health.get_mut(&inferred_transport) {
+                                        h.available = true;
+                                        h.consecutive_failures = 0;
+                                        h.last_rtt_ms = Some(rtt);
+                                        h.last_checked = Some(Utc::now());
+                                    }
+                                    if let Some((ref pid, _)) = connected_peer {
+                                        if let Some(peer) = guard.peers.get_mut(pid) {
+                                            peer.rtt_ms = Some(rtt);
+                                            peer.last_seen = Utc::now();
+                                        }
+                                    }
                                 }
+                                _ => {}
                             }
+                            let _ = ctx.event_tx.send(DaemonEvent::IncomingEnvelope(env));
                         }
-                    }
-                    Err(err) => {
-                        debug!(%remote_addr, "TCP peer disconnected: {err}");
-                        break;
+                        Err(err) => {
+                            warn!(%remote_addr, "Malformed JSON envelope: {err}");
+                        }
                     }
                 }
             }
-            out_res = outbound_rx.recv() => {
-                match out_res {
-                    Ok(env) => {
-                        if let Ok(frame) = Frame::from_envelope(&env) {
-                            if let Err(err) = frame.write_to(&mut writer).await {
-                                debug!(%remote_addr, "TCP write failed: {err}");
-                                break;
-                            }
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                        warn!(%remote_addr, skipped, "TCP outbound stream lagged");
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
-                }
+            Err(err) => {
+                debug!(%remote_addr, "TCP peer disconnected: {err}");
+                break;
             }
         }
     }
+
+    drop(write_tx);
+    writer_handle.abort();
 
     if let Some((peer_id, conn_id)) = connected_peer {
         let change_evt = {

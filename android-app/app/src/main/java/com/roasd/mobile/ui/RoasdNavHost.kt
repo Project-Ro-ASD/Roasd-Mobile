@@ -159,6 +159,8 @@ fun RoasdNavHost(
                     transportStatus = transportStatus,
                     webDavRunning = webDavState.running,
                     onPickFileToSend = onPickFileToSend,
+                    onConnectPeer = viewModel::connectHost,
+                    onScanNetwork = viewModel::scanNetwork,
                     onOpenConnect = {
                         navController.navigate(ROUTE_CONNECT) { launchSingleTop = true }
                     },
