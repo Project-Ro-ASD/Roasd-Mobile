@@ -1,0 +1,46 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/roasd-proto",
+    "crates/roasd-transport",
+    "crates/roasd-transfer",
+    "crates/roasd-media",
+    "crates/roasd-smart",
+    "crates/roasd-daemon",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Roasd-Mobile Contributors"]
+repository = "https://local/roasd-mobile"
+
+[workspace.dependencies]
+tokio = { version = "1.41", features = ["full"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1.11", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+bytes = "1.8"
+async-trait = "0.1"
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+rand = "0.8"
+regex = "1.11"
+axum = { version = "0.7", features = ["ws", "json", "multipart"] }
+tower-http = { version = "0.6", features = ["cors", "fs", "trace"] }
+sysinfo = "0.32"
+notify = "6.1"
+directories = "5.0"
+roasd-proto = { path = "crates/roasd-proto" }
+roasd-transport = { path = "crates/roasd-transport" }
+roasd-transfer = { path = "crates/roasd-transfer" }
+roasd-media = { path = "crates/roasd-media" }
+roasd-smart = { path = "crates/roasd-smart" }
