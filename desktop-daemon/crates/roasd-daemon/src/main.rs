@@ -40,17 +40,7 @@ impl DaemonState {
         self.modules.get(&id).cloned()
     }
 
-    pub async fn dispatch_envelope(&self, envelope: Envelope) -> Option<Envelope> {
-        let _ = self
-            .ctx
-            .event_tx
-            .send(DaemonEvent::IncomingEnvelope(envelope.clone()));
-
-        if let roasd_proto::Payload::Hello(ref info) = envelope.payload {
-            let mut peer = self.connected_peer.write().await;
-            *peer = Some(info.clone());
-        }
-
+    pub async fn dispatch_envelope_only(&self, envelope: Envelope) -> Option<Envelope> {
         if let Some(module) = self.get_module(envelope.module) {
             match module.handle_envelope(&envelope, &self.ctx).await {
                 Ok(reply) => return reply,
@@ -177,10 +167,8 @@ async fn main() -> Result<()> {
     let api_state = Arc::clone(&state);
     let peer_state = Arc::clone(&state);
 
-    let peer_handle = tokio::spawn(async move {
-        if let Err(err) = peer_server::run_tcp_control_server(peer_state, ports::CONTROL_TLS_TCP).await {
-            error!(error = %err, "TCP control server exited with error");
-        }
+    let router_handle = tokio::spawn(async move {
+        peer_server::run_envelope_router(peer_state).await;
     });
 
     let api_handle = tokio::spawn(async move {
@@ -199,7 +187,7 @@ async fn main() -> Result<()> {
     tokio::signal::ctrl_c().await?;
     info!("Shutdown signal received; stopping all 20 modules...");
 
-    peer_handle.abort();
+    router_handle.abort();
     api_handle.abort();
 
     for id in ModuleId::ALL {

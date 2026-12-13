@@ -6,8 +6,10 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.Uri
+import android.os.BatteryManager
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
@@ -162,11 +164,48 @@ class RoasdCoreService : LifecycleService() {
         promoteToForeground("Fedora bağlantısı hazırlanıyor...")
 
         transportManager.start()
-        dropZoneModule.start()
+        lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            dropZoneModule.start()
+        }
         clipboardModule.start()
 
         observeModuleHealth()
+        startBatteryTelemetryLoop()
         RoasdServiceRegistry.attach(this)
+    }
+
+    private fun startBatteryTelemetryLoop() {
+        lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            while (true) {
+                if (transportManager.status.value.connected) {
+                    runCatching {
+                        val bm = getSystemService(BatteryManager::class.java)
+                        val sticky = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                        val level = sticky?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+                        val scale = sticky?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+                        val percent = if (level >= 0 && scale > 0) (level * 100 / scale).coerceIn(0, 100) else 0
+                        val statusInt = sticky?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+                        val charging = statusInt == BatteryManager.BATTERY_STATUS_CHARGING ||
+                            statusInt == BatteryManager.BATTERY_STATUS_FULL
+                        val tempTenths = sticky?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 300) ?: 300
+                        val voltageMv = sticky?.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 3900) ?: 3900
+                        val rawCurrentUa = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) ?: 0
+                        val currentMa = if (kotlin.math.abs(rawCurrentUa) > 10_000) rawCurrentUa / 1000 else rawCurrentUa
+                        val payloadJson = org.json.JSONObject().apply {
+                            put("device_role", "phone")
+                            put("percent", percent)
+                            put("charging", charging)
+                            put("current_ma", currentMa)
+                            put("voltage_mv", voltageMv)
+                            put("temperature_c", tempTenths / 10.0)
+                            put("charge_limit_percent", 80)
+                        }.toString()
+                        dispatchExternalPayload("m15_battery_thermal", "battery_telemetry", payloadJson)
+                    }
+                }
+                kotlinx.coroutines.delay(15_000L)
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {

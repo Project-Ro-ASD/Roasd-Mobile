@@ -534,8 +534,8 @@ impl ResumableTransferModule {
             rec.transferred_bytes = resume_offset;
             rec.state = TransferState::InProgress;
             rec.updated_at = Utc::now();
-            guard.state = ModuleState::Active;
             let rec_clone = rec.clone();
+            guard.state = ModuleState::Active;
             let flag = guard
                 .cancel_flags
                 .entry(transfer_id)

@@ -232,11 +232,20 @@ class M01TransportManager(
             if (!preferredMac.isNullOrBlank()) {
                 dev.address.equals(preferredMac, ignoreCase = true)
             } else {
+                val hasRoasdUuid = runCatching {
+                    dev.uuids?.any { it.uuid == ROASD_RFCOMM_UUID } == true
+                }.getOrDefault(false)
                 val n = dev.name.orEmpty().lowercase()
-                n.contains("fedora") || n.contains("linux") || n.contains("roasd") || n.contains("pc")
+                hasRoasdUuid ||
+                    n.contains("fedora") ||
+                    n.contains("linux") ||
+                    n.contains("roasd") ||
+                    n.contains("desktop") ||
+                    n.contains("laptop") ||
+                    n.contains("workstation")
             }
-        } ?: bonded.firstOrNull() ?: run {
-            _status.update { it.copy(statusMessage = "Eşleştirilmiş Bluetooth cihazı bulunamadı") }
+        } ?: run {
+            _status.update { it.copy(statusMessage = "Roasd uyumlu eşleştirilmiş Bluetooth host bulunamadı (Wi-Fi/USB bekleniyor)") }
             return@withContext false
         }
 

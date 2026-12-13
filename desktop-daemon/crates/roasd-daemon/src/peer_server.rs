@@ -1,92 +1,57 @@
-//! Length-prefixed TCP peer control bridge (port 47891) connecting Samsung Galaxy S24 FE
-//! to all 20 Rust modules over Wi-Fi LAN or USB-ADB reverse tunnel.
+//! Central envelope router bridging `M01 MultiTransportModule` (which owns TCP port 47891
+//! and UDP discovery port 47890) to all 20 Rust modules (`M01..M20`) and `connected_peer` state.
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 
-use anyhow::Result;
-use roasd_proto::{Envelope, Frame, FrameKind, ModuleId, Payload};
-use tokio::net::{TcpListener, TcpStream};
+use roasd_proto::{DaemonEvent, ModuleId, Payload};
 use tracing::{debug, info, warn};
 
 use crate::DaemonState;
 
-pub async fn run_tcp_control_server(state: Arc<DaemonState>, port: u16) -> Result<()> {
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
-    let listener = TcpListener::bind(addr).await?;
-    info!(%addr, "Listening for S24 FE peer wire connections");
+/// Subscribes to `DaemonEvent::IncomingEnvelope` emitted by `M01 MultiTransportModule`
+/// and dispatches each wire envelope to the target `RoasdModule`, forwarding any reply
+/// envelope back over `ctx.outbound_tx` to the connected S24 FE peer.
+pub async fn run_envelope_router(state: Arc<DaemonState>) {
+    let mut rx = state.ctx.event_tx.subscribe();
+    info!("Central 20-module envelope router started");
 
     loop {
-        let (stream, peer_addr) = listener.accept().await?;
-        let conn_state = Arc::clone(&state);
-        tokio::spawn(async move {
-            info!(%peer_addr, "Peer connected to Roasd control port");
-            if let Err(err) = handle_peer_connection(stream, peer_addr, conn_state).await {
-                debug!(%peer_addr, error = %err, "Peer connection closed");
-            }
-        });
-    }
-}
+        match rx.recv().await {
+            Ok(DaemonEvent::IncomingEnvelope(envelope)) => {
+                if let Payload::Hello(ref info) = envelope.payload {
+                    let mut peer = state.connected_peer.write().await;
+                    *peer = Some(info.clone());
+                    info!(
+                        device_id = %info.device_id,
+                        name = %info.name,
+                        model = %info.model,
+                        "Peer handshake recorded in daemon state"
+                    );
+                }
 
-async fn handle_peer_connection(
-    stream: TcpStream,
-    peer_addr: SocketAddr,
-    state: Arc<DaemonState>,
-) -> Result<()> {
-    let _ = stream.set_nodelay(true);
-    let (mut reader, mut writer) = stream.into_split();
+                // M01 handles its own Hello/Ping/Pong directly on the socket, so route
+                // all other modules (and M01 TransportSwitchRequest) to their registered module.
+                let should_dispatch = match (envelope.module, &envelope.payload) {
+                    (ModuleId::M01MultiTransport, Payload::Hello(_) | Payload::Ping { .. } | Payload::Pong { .. }) => false,
+                    _ => true,
+                };
 
-    // Send immediate Hello with local Fedora DeviceInfo
-    let hello = Envelope::new(
-        ModuleId::M01MultiTransport,
-        state.local_device.device_id.clone(),
-        Payload::Hello(state.local_device.clone()),
-    );
-    let hello_frame = Frame::from_envelope(&hello)?;
-    hello_frame.write_to(&mut writer).await?;
-
-    let mut outbound_rx = state.ctx.outbound_tx.subscribe();
-
-    let writer_task = tokio::spawn(async move {
-        while let Ok(env) = outbound_rx.recv().await {
-            match Frame::from_envelope(&env) {
-                Ok(frame) => {
-                    if let Err(err) = frame.write_to(&mut writer).await {
-                        debug!(%peer_addr, error = %err, "Outbound write failed");
-                        break;
+                if should_dispatch {
+                    if let Some(reply) = state.dispatch_envelope_only(envelope).await {
+                        if let Err(err) = state.ctx.outbound_tx.send(reply) {
+                            debug!(error = %err, "No active peer subscriber for module reply");
+                        }
                     }
                 }
-                Err(err) => warn!(error = %err, "Failed to encode outbound frame"),
             }
-        }
-    });
-
-    loop {
-        let frame = match Frame::read_from(&mut reader).await {
-            Ok(f) => f,
-            Err(err) => {
-                debug!(%peer_addr, error = %err, "Peer read loop ended");
-                break;
+            Ok(DaemonEvent::TransportChanged { transport, peer_id, latency_ms }) => {
+                debug!(?transport, ?peer_id, latency_ms, "Transport link updated");
             }
-        };
-
-        match frame.kind {
-            FrameKind::JsonEnvelope => match frame.into_envelope() {
-                Ok(envelope) => {
-                    if let Some(reply) = state.dispatch_envelope(envelope).await {
-                        let _ = state.ctx.outbound_tx.send(reply);
-                    }
-                }
-                Err(err) => warn!(%peer_addr, error = %err, "Invalid JSON envelope from peer"),
-            },
-            FrameKind::BinaryFileChunk
-            | FrameKind::BinaryVideoPacket
-            | FrameKind::BinaryAudioOpus => {
-                debug!(%peer_addr, kind = ?frame.kind, len = frame.body.len(), "Received binary media/file frame");
+            Ok(_) => {}
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                warn!(skipped, "Envelope router lagged behind event bus");
             }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
         }
     }
-
-    writer_task.abort();
-    Ok(())
 }

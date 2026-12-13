@@ -368,7 +368,7 @@ impl DropZoneSyncModule {
         let (norm_rel, rel_buf) = sanitize_relative_path(relative_path)?;
         let zone_path = {
             let mut guard = self.inner.write().await;
-            let Some(zone) = guard.zones.get(zone_name) else {
+            let Some(zone_path) = guard.zones.get(zone_name).map(|z| z.path.clone()) else {
                 warn!(zone = %zone_name, "Ignoring SyncFileChanged for unknown zone");
                 return Ok(());
             };
@@ -382,7 +382,7 @@ impl DropZoneSyncModule {
                 },
                 deleted,
             );
-            zone.path.clone()
+            zone_path
         };
 
         let target = zone_path.join(rel_buf);
@@ -395,10 +395,15 @@ impl DropZoneSyncModule {
                 }
             }
             let mut guard = self.inner.write().await;
-            if let Some(list) = guard.cached_manifests.get_mut(zone_name) {
+            let new_count = if let Some(list) = guard.cached_manifests.get_mut(zone_name) {
                 list.retain(|e| e.relative_path != norm_rel);
+                Some(list.len())
+            } else {
+                None
+            };
+            if let Some(count) = new_count {
                 if let Some(z) = guard.zones.get_mut(zone_name) {
-                    z.file_count = list.len();
+                    z.file_count = count;
                 }
             }
             guard
