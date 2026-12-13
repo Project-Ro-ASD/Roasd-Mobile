@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="roasd_identity_prefs.xml" />
+        <exclude domain="file" path="roasd_trusted_peers.json" />
+    </cloud-backup>
+</data-extraction-rules>

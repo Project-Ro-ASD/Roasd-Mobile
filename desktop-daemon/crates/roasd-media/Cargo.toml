@@ -1,0 +1,19 @@
+[package]
+name = "roasd-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Roasd-Mobile media, audio, Wayland input, and macro deck modules (M06-M11)"
+
+[dependencies]
+roasd-proto.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+bytes.workspace = true
+async-trait.workspace = true
+sysinfo.workspace = true
+directories.workspace = true

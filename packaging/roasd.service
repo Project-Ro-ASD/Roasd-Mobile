@@ -1,0 +1,33 @@
+[Unit]
+Description=Roasd-Mobile Desktop Daemon (Fedora <-> Samsung Galaxy S24 FE Hub)
+Documentation=file:///usr/share/doc/roasd-mobile/README.md
+After=network-online.target graphical-session.target pipewire.service wireplumber.service
+Wants=network-online.target pipewire.service wireplumber.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/roasd-daemon
+WorkingDirectory=%h
+Environment=RUST_LOG=info,roasd=info
+Environment=ROASD_UI_BIND=127.0.0.1:47892
+Environment=ROASD_UI_DIST=%h/.local/share/roasd/ui
+Environment=ROASD_WEBCAM_DEVICE=/dev/video10
+Environment=ROASD_DROPZONE_DIR=%h/RoasdDrop
+Restart=on-failure
+RestartSec=3
+StartLimitIntervalSec=60
+StartLimitBurst=5
+TimeoutStopSec=10
+KillSignal=SIGTERM
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=roasd-daemon
+
+# Lightweight security hardening compatible with Wayland, PipeWire, ADB, and v4l2loopback
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0077
+
+[Install]
+WantedBy=default.target

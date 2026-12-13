@@ -1,0 +1,180 @@
+package com.roasd.mobile
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.core.content.ContextCompat
+import com.roasd.mobile.core.RoasdCoreService
+import com.roasd.mobile.features.FeatureHubScreen
+import com.roasd.mobile.features.FeatureModuleRoute
+import com.roasd.mobile.features.bridge.FeatureBridge
+import com.roasd.mobile.features.bridge.FeatureEnvelope
+import com.roasd.mobile.ui.RoasdNavHost
+import com.roasd.mobile.ui.RoasdViewModel
+import com.roasd.mobile.ui.screens.FeatureTabHooks
+import com.roasd.mobile.ui.theme.RoasdMobileTheme
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+/**
+ * Main Samsung Galaxy S24 FE (One UI / Material 3 Dynamic Color) host activity.
+ */
+class MainActivity : ComponentActivity() {
+
+    private val viewModel: RoasdViewModel by viewModels()
+
+    private val permissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        // Core service adapts gracefully to granted permissions
+        RoasdCoreService.start(this)
+    }
+
+    private val filePickerLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.sendFile(uri)
+        }
+    }
+
+    private val safTreePickerLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            runCatching {
+                contentResolver.takePersistableUriPermission(
+                    treeUri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            }
+            viewModel.setWebDavSafTree(treeUri)
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+
+        requestRuntimePermissionsAndStartService()
+        handlePairingIntent(intent)
+
+        setContent {
+            RoasdMobileTheme {
+                val transportStatus by viewModel.transportStatus.collectAsState()
+                val lastIncoming by viewModel.incomingFeatureEvent.collectAsState()
+
+                val featureBridge = remember {
+                    val incomingFlow = MutableStateFlow<FeatureEnvelope?>(null)
+                    val hostFlow = MutableStateFlow("127.0.0.1")
+                    val connectedFlow = MutableStateFlow(false)
+                    object : FeatureBridge {
+                        override fun sendPayload(moduleId: String, type: String, jsonData: String) {
+                            viewModel.dispatchFeaturePayload(moduleId, type, jsonData)
+                        }
+
+                        override val incomingEvents: StateFlow<FeatureEnvelope?> = incomingFlow.asStateFlow()
+                        override val peerHostAddress: StateFlow<String> = hostFlow.asStateFlow()
+                        override val isConnected: StateFlow<Boolean> = connectedFlow.asStateFlow()
+
+                        fun updateConnection(connected: Boolean, host: String?) {
+                            connectedFlow.value = connected
+                            if (!host.isNullOrBlank()) hostFlow.value = host
+                        }
+
+                        fun pushIncoming(moduleId: String, type: String, jsonData: String) {
+                            incomingFlow.value = FeatureEnvelope(
+                                id = java.util.UUID.randomUUID().toString(),
+                                moduleId = moduleId,
+                                type = type,
+                                jsonData = jsonData
+                            )
+                        }
+                    }
+                }
+
+                LaunchedEffect(transportStatus.connected, transportStatus.peerHost) {
+                    featureBridge.updateConnection(transportStatus.connected, transportStatus.peerHost)
+                }
+                LaunchedEffect(lastIncoming) {
+                    val evt = lastIncoming
+                    if (evt != null) {
+                        featureBridge.pushIncoming(evt.moduleId, evt.type, evt.jsonData)
+                    }
+                }
+
+                val featureTabHooks = remember(featureBridge) {
+                    FeatureTabHooks(
+                        mediaAndInputContent = { _, _ ->
+                            FeatureHubScreen(
+                                bridge = featureBridge,
+                                initialRoute = FeatureModuleRoute.M06_SCREEN_MIRROR
+                            )
+                        },
+                        smartAndAutoContent = { _, _ ->
+                            FeatureHubScreen(
+                                bridge = featureBridge,
+                                initialRoute = FeatureModuleRoute.M12_M13_NOTIF_OTP
+                            )
+                        }
+                    )
+                }
+
+                RoasdNavHost(
+                    viewModel = viewModel,
+                    featureTabHooks = featureTabHooks,
+                    onPickFileToSend = { filePickerLauncher.launch(arrayOf("*/*")) },
+                    onPickWebDavFolder = { safTreePickerLauncher.launch(null) }
+                )
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handlePairingIntent(intent)
+    }
+
+    private fun handlePairingIntent(intent: Intent?) {
+        val data = intent?.data ?: return
+        if (data.scheme.equals("roasd", ignoreCase = true) && data.host.equals("pair", ignoreCase = true)) {
+            viewModel.pairFromQr(data.toString())
+        }
+    }
+
+    private fun requestRuntimePermissionsAndStartService() {
+        val needed = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                add(Manifest.permission.BLUETOOTH_CONNECT)
+                add(Manifest.permission.BLUETOOTH_SCAN)
+                add(Manifest.permission.BLUETOOTH_ADVERTISE)
+            }
+            add(Manifest.permission.CAMERA)
+            add(Manifest.permission.RECORD_AUDIO)
+            add(Manifest.permission.READ_PHONE_STATE)
+        }.filter { perm ->
+            ContextCompat.checkSelfPermission(this, perm) != PackageManager.PERMISSION_GRANTED
+        }
+
+        if (needed.isNotEmpty()) {
+            permissionLauncher.launch(needed.toTypedArray())
+        } else {
+            RoasdCoreService.start(this)
+        }
+    }
+}

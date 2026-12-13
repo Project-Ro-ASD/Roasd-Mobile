@@ -1,0 +1,419 @@
+package com.roasd.mobile.core
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.Uri
+import android.os.Binder
+import android.os.Build
+import android.os.IBinder
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.lifecycle.LifecycleService
+import androidx.lifecycle.lifecycleScope
+import com.roasd.mobile.MainActivity
+import com.roasd.mobile.R
+import com.roasd.mobile.modules.M01TransportManager
+import com.roasd.mobile.modules.M02ResumableTransfer
+import com.roasd.mobile.modules.M03DropZoneSync
+import com.roasd.mobile.modules.M04SafWebDavServer
+import com.roasd.mobile.modules.M05SmartClipboard
+import com.roasd.mobile.modules.M20QrPairingDiagnostics
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+/**
+ * Neutral event contract forwarded to `:feature-modules` (M06..M19) without circular dependencies.
+ */
+data class IncomingFeatureEvent(
+    val id: String,
+    val moduleId: String,
+    val type: String,
+    val jsonData: String,
+    val sourceDevice: String,
+    val receivedAtMs: Long = System.currentTimeMillis()
+)
+
+object RoasdServiceRegistry {
+    private val _service = MutableStateFlow<RoasdCoreService?>(null)
+    val service: StateFlow<RoasdCoreService?> = _service.asStateFlow()
+
+    internal fun attach(instance: RoasdCoreService) {
+        _service.value = instance
+    }
+
+    internal fun detach(instance: RoasdCoreService) {
+        if (_service.value === instance) {
+            _service.value = null
+        }
+    }
+}
+
+/**
+ * Core Android Foreground Service hosting M01 Multi-Transport failover,
+ * Category A modules (M02..M05), M20 Security/Pairing Diagnostics,
+ * and the event router for all 20 modules (M01..M20).
+ */
+class RoasdCoreService : LifecycleService() {
+    companion object {
+        const val CHANNEL_ID = "roasd_core_service"
+        const val NOTIFICATION_ID = 47891
+        const val ACTION_STOP = "com.roasd.mobile.action.STOP"
+
+        fun start(context: Context) {
+            val intent = Intent(context, RoasdCoreService::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }
+    }
+
+    inner class LocalBinder : Binder() {
+        fun getService(): RoasdCoreService = this@RoasdCoreService
+    }
+
+    private val binder = LocalBinder()
+
+    lateinit var identity: RoasdCrypto.DeviceIdentityKey
+        private set
+
+    lateinit var transportManager: M01TransportManager
+        private set
+
+    lateinit var transferModule: M02ResumableTransfer
+        private set
+
+    lateinit var dropZoneModule: M03DropZoneSync
+        private set
+
+    lateinit var webDavModule: M04SafWebDavServer
+        private set
+
+    lateinit var clipboardModule: M05SmartClipboard
+        private set
+
+    lateinit var pairingDiagnostics: M20QrPairingDiagnostics
+        private set
+
+    private val _incomingFeatureEvent = MutableStateFlow<IncomingFeatureEvent?>(null)
+    val incomingFeatureEvent: StateFlow<IncomingFeatureEvent?> = _incomingFeatureEvent.asStateFlow()
+
+    private val _moduleStatuses = MutableStateFlow(defaultModuleStatuses())
+    val moduleStatuses: StateFlow<List<ModuleStatusSnapshot>> = _moduleStatuses.asStateFlow()
+
+    override fun onCreate() {
+        super.onCreate()
+        identity = RoasdCrypto.loadOrCreateIdentity(applicationContext)
+
+        transportManager = M01TransportManager(
+            context = applicationContext,
+            scope = lifecycleScope,
+            localDeviceProvider = { identity.toDeviceInfo() },
+            onEnvelopeReceived = { envelope -> routeIncomingEnvelope(envelope) }
+        )
+
+        transferModule = M02ResumableTransfer(
+            context = applicationContext,
+            scope = lifecycleScope,
+            localDeviceId = { identity.deviceId },
+            sendEnvelope = { env -> transportManager.sendEnvelope(env) }
+        )
+
+        dropZoneModule = M03DropZoneSync(
+            context = applicationContext,
+            scope = lifecycleScope,
+            localDeviceId = { identity.deviceId },
+            sendEnvelope = { env -> transportManager.sendEnvelope(env) },
+            onPushFileRequested = { file, relPath -> transferModule.sendFile(file, relPath) }
+        )
+
+        webDavModule = M04SafWebDavServer(
+            context = applicationContext,
+            scope = lifecycleScope,
+            localDeviceId = { identity.deviceId },
+            sendEnvelope = { env -> transportManager.sendEnvelope(env) }
+        )
+
+        clipboardModule = M05SmartClipboard(
+            context = applicationContext,
+            scope = lifecycleScope,
+            localDeviceId = { identity.deviceId },
+            sendEnvelope = { env -> transportManager.sendEnvelope(env) }
+        )
+
+        pairingDiagnostics = M20QrPairingDiagnostics(
+            context = applicationContext,
+            identity = identity,
+            sendEnvelope = { env -> transportManager.sendEnvelope(env) },
+            connectPeer = { host, port -> transportManager.connectTcp(host, port) }
+        )
+
+        createNotificationChannel()
+        promoteToForeground("Fedora bağlantısı hazırlanıyor...")
+
+        transportManager.start()
+        dropZoneModule.start()
+        clipboardModule.start()
+
+        observeModuleHealth()
+        RoasdServiceRegistry.attach(this)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        super.onStartCommand(intent, flags, startId)
+        if (intent?.action == ACTION_STOP) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        return START_STICKY
+    }
+
+    override fun onBind(intent: Intent): IBinder {
+        super.onBind(intent)
+        return binder
+    }
+
+    override fun onDestroy() {
+        RoasdServiceRegistry.detach(this)
+        clipboardModule.stop()
+        webDavModule.stop()
+        dropZoneModule.stop()
+        transportManager.stop()
+        super.onDestroy()
+    }
+
+    /**
+     * Bridge hook used by `:feature-modules` (M06..M19) to send JSON payloads over the active transport.
+     */
+    fun dispatchExternalPayload(moduleIdWire: String, payloadType: String, jsonData: String) {
+        val moduleId = ModuleId.fromWireName(moduleIdWire) ?: return
+        val envelope = Envelope.create(
+            module = moduleId,
+            sourceDevice = identity.deviceId,
+            payload = Payload.fromRawJson(payloadType, jsonData)
+        )
+        lifecycleScope.launch {
+            transportManager.sendEnvelope(envelope)
+        }
+    }
+
+    fun sendNotificationEvent(event: NotificationEventData) {
+        val envelope = Envelope.create(
+            module = ModuleId.M12SmartNotifications,
+            sourceDevice = identity.deviceId,
+            payload = Payload.of(PayloadTypes.NOTIFICATION_EVENT, event)
+        )
+        lifecycleScope.launch {
+            transportManager.sendEnvelope(envelope)
+        }
+    }
+
+    fun requestFailover(preferred: TransportKind? = null) {
+        lifecycleScope.launch {
+            if (preferred != null) {
+                transportManager.requestTransportSwitch(preferred, "manual_user_switch")
+            } else {
+                transportManager.attemptFailover()
+            }
+        }
+    }
+
+    fun connectToHost(host: String, port: Int = RoasdPorts.CONTROL_TLS_TCP) {
+        lifecycleScope.launch {
+            transportManager.connectTcp(host, port)
+        }
+    }
+
+    fun runPingProbe() {
+        lifecycleScope.launch {
+            transportManager.sendPingNow()
+        }
+    }
+
+    fun sendFileUri(uri: Uri) {
+        transferModule.sendUri(uri)
+    }
+
+    fun setWebDavSafTree(uri: Uri) {
+        webDavModule.setSafTreeUri(uri)
+    }
+
+    fun toggleWebDavServer(enable: Boolean) {
+        if (enable) webDavModule.start() else webDavModule.stop()
+    }
+
+    private suspend fun routeIncomingEnvelope(envelope: Envelope) {
+        when (envelope.module) {
+            ModuleId.M01MultiTransport -> transportManager.handleIncomingControl(envelope)
+            ModuleId.M02ResumableTransfer -> transferModule.handleEnvelope(envelope)
+            ModuleId.M03DropZoneSync -> dropZoneModule.handleEnvelope(envelope)
+            ModuleId.M04LiveFilesystem -> {
+                if (envelope.payload.type == PayloadTypes.FILESYSTEM_MOUNT_INFO) {
+                    webDavModule.announceMountInfo()
+                }
+            }
+            ModuleId.M05SmartClipboard -> clipboardModule.handleEnvelope(envelope)
+            ModuleId.M20SecurityDiagnostics -> pairingDiagnostics.handleEnvelope(envelope)
+            else -> {
+                // Forward M06..M19 events to feature-modules bridge
+                _incomingFeatureEvent.value = IncomingFeatureEvent(
+                    id = envelope.id,
+                    moduleId = envelope.module.wireName,
+                    type = envelope.payload.type,
+                    jsonData = envelope.payload.data.toString(),
+                    sourceDevice = envelope.sourceDevice
+                )
+            }
+        }
+    }
+
+    private fun observeModuleHealth() {
+        lifecycleScope.launch {
+            transportManager.status.collectLatest { st ->
+                val state = if (st.connected) ModuleState.Active else ModuleState.Ready
+                updateModuleStatus(
+                    ModuleId.M01MultiTransport,
+                    state,
+                    if (st.connected) "${st.activeTransport.label} · ${"%.1f".format(st.rttMs)} ms" else st.statusMessage
+                )
+                pairingDiagnostics.updateLocalDiagnostics(
+                    activeTransport = st.activeTransport,
+                    rttMs = st.rttMs,
+                    jitterMs = st.jitterMs,
+                    connected = st.connected
+                )
+                updateNotification(
+                    if (st.connected) "${st.activeTransport.label} bağlı (${"%.1f".format(st.rttMs)} ms)"
+                    else st.statusMessage
+                )
+            }
+        }
+
+        lifecycleScope.launch {
+            transferModule.transfers.collectLatest { list ->
+                val activeCount = list.count { it.status == com.roasd.mobile.modules.TransferStatus.TRANSFERRING }
+                updateModuleStatus(
+                    ModuleId.M02ResumableTransfer,
+                    if (activeCount > 0) ModuleState.Active else ModuleState.Ready,
+                    if (activeCount > 0) "$activeCount aktif aktarım" else "${list.size} kayıtlı aktarım"
+                )
+            }
+        }
+
+        lifecycleScope.launch {
+            dropZoneModule.zones.collectLatest { zones ->
+                val totalFiles = zones.sumOf { it.fileCount }
+                updateModuleStatus(
+                    ModuleId.M03DropZoneSync,
+                    if (zones.isNotEmpty()) ModuleState.Active else ModuleState.Ready,
+                    "${zones.size} klasör izleniyor · $totalFiles dosya"
+                )
+            }
+        }
+
+        lifecycleScope.launch {
+            webDavModule.state.collectLatest { wd ->
+                updateModuleStatus(
+                    ModuleId.M04LiveFilesystem,
+                    if (wd.running) ModuleState.Active else ModuleState.Ready,
+                    if (wd.running) "WebDAV :${wd.port} açık (${wd.rootLabel})" else "Kapalı"
+                )
+            }
+        }
+
+        lifecycleScope.launch {
+            clipboardModule.history.collectLatest { items ->
+                updateModuleStatus(
+                    ModuleId.M05SmartClipboard,
+                    ModuleState.Active,
+                    "${items.size}/20 geçmiş · Gizlilik filtresi aktif"
+                )
+            }
+        }
+
+        lifecycleScope.launch {
+            pairingDiagnostics.state.collectLatest { pd ->
+                updateModuleStatus(
+                    ModuleId.M20SecurityDiagnostics,
+                    if (pd.trustedPeers.isNotEmpty()) ModuleState.Active else ModuleState.Ready,
+                    "${pd.trustedPeers.size} güvenilir cihaz · ${identity.fingerprint.take(11)}..."
+                )
+            }
+        }
+    }
+
+    private fun updateModuleStatus(id: ModuleId, state: ModuleState, summary: String) {
+        _moduleStatuses.update { list ->
+            list.map {
+                if (it.id == id) it.copy(state = state, summary = summary) else it
+            }
+        }
+    }
+
+    private fun defaultModuleStatuses(): List<ModuleStatusSnapshot> =
+        ModuleId.entries.map { module ->
+            ModuleStatusSnapshot(
+                id = module,
+                state = if (module.number in 1..5 || module.number == 20) ModuleState.Ready else ModuleState.Ready,
+                enabled = true,
+                summary = if (module.number in 6..19) "Modül kancası hazır (:feature-modules)" else "Başlatılıyor"
+            )
+        }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                getString(R.string.core_service_channel_name),
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = getString(R.string.core_service_channel_desc)
+                setShowBadge(false)
+            }
+            val nm = getSystemService(NotificationManager::class.java)
+            nm?.createNotificationChannel(channel)
+        }
+    }
+
+    private fun buildNotification(statusText: String): Notification {
+        val openIntent = Intent(this, MainActivity::class.java)
+        val pendingOpen = PendingIntent.getActivity(
+            this,
+            0,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setContentTitle("Roasd-Mobile")
+            .setContentText(statusText)
+            .setOngoing(true)
+            .setContentIntent(pendingOpen)
+            .build()
+    }
+
+    private fun promoteToForeground(statusText: String) {
+        val notification = buildNotification(statusText)
+        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+        } else {
+            0
+        }
+        ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, type)
+    }
+
+    private fun updateNotification(statusText: String) {
+        val nm = getSystemService(NotificationManager::class.java)
+        nm?.notify(NOTIFICATION_ID, buildNotification(statusText))
+    }
+}
