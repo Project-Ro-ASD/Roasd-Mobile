@@ -5,7 +5,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -15,6 +14,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
 import com.roasd.mobile.core.RoasdCoreService
 import com.roasd.mobile.features.FeatureHubScreen
 import com.roasd.mobile.features.FeatureModuleRoute
@@ -27,26 +27,27 @@ import com.roasd.mobile.ui.theme.RoasdMobileTheme
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.UUID
 
 /**
- * Main Samsung Galaxy S24 FE (One UI / Material 3 Dynamic Color) host activity.
+ * Main Samsung Galaxy S24 FE host activity.
+ * Extends FragmentActivity so BiometricPrompt never throws ClassCastException.
  */
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
 
     private val viewModel: RoasdViewModel by viewModels()
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
-        // Core service adapts gracefully to granted permissions
-        RoasdCoreService.start(this)
+        runCatching { RoasdCoreService.start(this) }
     }
 
     private val filePickerLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
-            viewModel.sendFile(uri)
+            runCatching { viewModel.sendFile(uri) }
         }
     }
 
@@ -60,7 +61,7 @@ class MainActivity : ComponentActivity() {
                     Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                 )
             }
-            viewModel.setWebDavSafTree(treeUri)
+            runCatching { viewModel.setWebDavSafTree(treeUri) }
         }
     }
 
@@ -96,7 +97,7 @@ class MainActivity : ComponentActivity() {
 
                         fun pushIncoming(moduleId: String, type: String, jsonData: String) {
                             incomingFlow.value = FeatureEnvelope(
-                                id = java.util.UUID.randomUUID().toString(),
+                                id = UUID.randomUUID().toString(),
                                 moduleId = moduleId,
                                 type = type,
                                 jsonData = jsonData
@@ -117,16 +118,17 @@ class MainActivity : ComponentActivity() {
 
                 val featureTabHooks = remember(featureBridge) {
                     FeatureTabHooks(
-                        mediaAndInputContent = { _, _ ->
+                        toolsHubContent = { requestedTool ->
+                            val initial = when (requestedTool) {
+                                "screen" -> FeatureModuleRoute.M06_SCREEN_MIRROR
+                                "camera" -> FeatureModuleRoute.M07_WEBCAM
+                                "touchpad" -> FeatureModuleRoute.M10_WAYLAND_INPUT
+                                "audio" -> FeatureModuleRoute.M08_AUDIO_BRIDGE
+                                else -> null
+                            }
                             FeatureHubScreen(
                                 bridge = featureBridge,
-                                initialRoute = FeatureModuleRoute.M06_SCREEN_MIRROR
-                            )
-                        },
-                        smartAndAutoContent = { _, _ ->
-                            FeatureHubScreen(
-                                bridge = featureBridge,
-                                initialRoute = FeatureModuleRoute.M12_M13_NOTIF_OTP
+                                initialRoute = initial
                             )
                         }
                     )
@@ -135,8 +137,8 @@ class MainActivity : ComponentActivity() {
                 RoasdNavHost(
                     viewModel = viewModel,
                     featureTabHooks = featureTabHooks,
-                    onPickFileToSend = { filePickerLauncher.launch(arrayOf("*/*")) },
-                    onPickWebDavFolder = { safTreePickerLauncher.launch(null) }
+                    onPickFileToSend = { runCatching { filePickerLauncher.launch(arrayOf("*/*")) } },
+                    onPickWebDavFolder = { runCatching { safTreePickerLauncher.launch(null) } }
                 )
             }
         }
@@ -150,7 +152,7 @@ class MainActivity : ComponentActivity() {
     private fun handlePairingIntent(intent: Intent?) {
         val data = intent?.data ?: return
         if (data.scheme.equals("roasd", ignoreCase = true) && data.host.equals("pair", ignoreCase = true)) {
-            viewModel.pairFromQr(data.toString())
+            runCatching { viewModel.pairFromQr(data.toString()) }
         }
     }
 
@@ -172,9 +174,9 @@ class MainActivity : ComponentActivity() {
         }
 
         if (needed.isNotEmpty()) {
-            permissionLauncher.launch(needed.toTypedArray())
+            runCatching { permissionLauncher.launch(needed.toTypedArray()) }
         } else {
-            RoasdCoreService.start(this)
+            runCatching { RoasdCoreService.start(this) }
         }
     }
 }

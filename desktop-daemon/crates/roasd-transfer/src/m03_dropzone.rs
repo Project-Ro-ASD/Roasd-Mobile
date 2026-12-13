@@ -562,10 +562,7 @@ impl RoasdModule for DropZoneSyncModule {
             title: self.id().title().to_string(),
             state: guard.state,
             enabled: guard.enabled,
-            summary: format!(
-                "{} drop zone(s) watched, {} tracked file(s)",
-                active_zones, total_files
-            ),
+            summary: format!("{} klasör izleniyor • {} dosya", active_zones, total_files),
             metrics: json!({
                 "zone_count": guard.zones.len(),
                 "active_zones": active_zones,
@@ -871,7 +868,13 @@ pub async fn scan_zone_manifest(zone_root: &Path) -> ProtoResult<Vec<SyncEntry>>
                 if rel_norm.is_empty() {
                     continue;
                 }
-                let sha256_hex = compute_file_sha256(&path).await?;
+                let sha256_hex = match compute_file_sha256(&path).await {
+                    Ok(h) => h,
+                    Err(err) => {
+                        warn!(path = %path.display(), error = %err, "Skipping unreadable file during drop zone scan");
+                        continue;
+                    }
+                };
                 let modified_unix_ms = meta
                     .modified()
                     .ok()

@@ -1019,12 +1019,11 @@ impl RoasdModule for SecurityDiagnosticsModule {
             .filter(|s| !s.used && s.expires_at > Utc::now())
             .count();
 
-        let summary = format!(
-            "Fingerprint: {} | Trusted peers: {} | firewalld: {}",
-            self.identity.fingerprint(),
-            peer_count,
-            if fw_ok { "OK" } else { "Needs repair" }
-        );
+        let summary = if fw_ok {
+            format!("Ağ hazır • {} güvenilen cihaz", peer_count)
+        } else {
+            format!("Güvenlik duvarı izni gerekli • {} güvenilen cihaz", peer_count)
+        };
 
         ModuleStatus {
             id: self.id(),

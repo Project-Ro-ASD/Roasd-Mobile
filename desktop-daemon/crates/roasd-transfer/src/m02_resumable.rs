@@ -397,6 +397,14 @@ impl ResumableTransferModule {
             return Ok(None);
         }
 
+        let chunk_end = offset.saturating_add(decoded.len() as u64);
+        if offset > record.total_bytes || chunk_end > record.total_bytes {
+            return Err(ProtoError::Module(format!(
+                "chunk range {}..{} exceeds declared file size {} for {}",
+                offset, chunk_end, record.total_bytes, transfer_id
+            )));
+        }
+
         let part_path = part_path_for(&record.local_path);
         let meta_path = meta_path_for(&record.local_path);
 
@@ -409,7 +417,6 @@ impl ResumableTransferModule {
         file.write_all(&decoded).await?;
         file.flush().await?;
 
-        let chunk_end = offset.saturating_add(decoded.len() as u64);
         let new_received = record
             .transferred_bytes
             .max(chunk_end)
@@ -786,15 +793,13 @@ impl RoasdModule for ResumableTransferModule {
             .count();
 
         let summary = if active_count > 0 {
-            format!(
-                "{} active transfer(s), {} completed, {} resumable",
-                active_count, completed_count, paused_count
-            )
+            format!("{} aktif aktarım • {} tamamlandı", active_count, completed_count)
+        } else if paused_count > 0 {
+            format!("{} tamamlandı • {} devam ettirilebilir", completed_count, paused_count)
+        } else if completed_count > 0 {
+            format!("Hazır • {} aktarım tamamlandı", completed_count)
         } else {
-            format!(
-                "Ready ({} completed, {} resumable)",
-                completed_count, paused_count
-            )
+            "Dosya aktarımı için hazır".to_string()
         };
 
         ModuleStatus {
@@ -833,7 +838,7 @@ impl RoasdModule for ResumableTransferModule {
                     .and_then(|v| v.as_u64())
                     .map(|v| v as u32)
                     .unwrap_or(DEFAULT_CHUNK_SIZE);
-                let src_path = PathBuf::from(raw_path);
+                let src_path = expand_user_path(raw_path);
                 let meta = fs::metadata(&src_path).await?;
 
                 if meta.is_file() {
@@ -987,7 +992,7 @@ async fn stream_outbound_chunks(
     let mut file = File::open(&record.local_path).await?;
     file.seek(SeekFrom::Start(start_offset)).await?;
 
-    let chunk_size = record.chunk_size.max(1024) as usize;
+    let chunk_size = record.chunk_size.clamp(1024, 4 * 1024 * 1024) as usize;
     let mut buf = vec![0u8; chunk_size];
     let mut offset = start_offset;
 
@@ -1180,6 +1185,19 @@ async fn collect_files_recursively(
     }
     out.sort_by(|a, b| a.1.cmp(&b.1));
     Ok(())
+}
+
+fn expand_user_path(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/") {
+        if let Some(user_dirs) = UserDirs::new() {
+            return user_dirs.home_dir().join(rest);
+        }
+    } else if raw == "~" {
+        if let Some(user_dirs) = UserDirs::new() {
+            return user_dirs.home_dir().to_path_buf();
+        }
+    }
+    PathBuf::from(raw)
 }
 
 fn default_download_dir() -> PathBuf {

@@ -1,5 +1,7 @@
 package com.roasd.mobile.features.m11
 
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -11,9 +13,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -28,18 +27,20 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.roasd.mobile.features.bridge.FeatureBridge
 import com.roasd.mobile.features.bridge.FeatureModuleIds
 import com.roasd.mobile.features.bridge.optFloatOrNull
 import com.roasd.mobile.features.bridge.sendJson
 import com.roasd.mobile.features.bridge.toJsonObjectList
-import com.roasd.mobile.features.ui.FeatureCard
-import com.roasd.mobile.features.ui.ModuleHeaderBanner
+import com.roasd.mobile.features.ui.CleanActionButton
+import com.roasd.mobile.features.ui.CleanCard
+import com.roasd.mobile.features.ui.CleanStatusPill
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -64,13 +65,13 @@ data class MacroDeckButton(
     val col: Int,
 )
 
-private val DefaultMacroButtons = listOf(
+private val DefaultShortcutButtons = listOf(
     MacroDeckButton("terminal", "Terminal", ">_", "#2563EB", "ptyxis || gnome-terminal || konsole", 0, 0),
-    MacroDeckButton("screenshot", "Ekran Görüntüsü", "SCR", "#0891B2", "gnome-screenshot -i", 0, 1),
-    MacroDeckButton("mute_mic", "Mikrofon Sustur", "MIC", "#DC2626", "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle", 0, 2),
+    MacroDeckButton("screenshot", "Ekran Görüntüsü", "EG", "#0891B2", "gnome-screenshot -i", 0, 1),
+    MacroDeckButton("mute_mic", "Mikrofon Sustur", "MK", "#DC2626", "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle", 0, 2),
     MacroDeckButton("media_toggle", "Oynat / Duraklat", "▶‖", "#7C3AED", "playerctl play-pause", 1, 0),
-    MacroDeckButton("lock_pc", "Oturumu Kilitle", "LCK", "#D97706", "loginctl lock-session", 1, 1),
-    MacroDeckButton("files", "Dosya Yöneticisi", "DIR", "#059669", "xdg-open ~", 1, 2),
+    MacroDeckButton("lock_pc", "Ekranı Kilitle", "KL", "#D97706", "loginctl lock-session", 1, 1),
+    MacroDeckButton("files", "Dosyalar", "DS", "#059669", "xdg-open ~", 1, 2),
 )
 
 @Composable
@@ -82,7 +83,7 @@ fun MacroDeckMonitorScreen(
     val haptics = LocalHapticFeedback.current
 
     var stats by remember { mutableStateOf(FedoraSystemStats()) }
-    var buttons by remember { mutableStateOf(DefaultMacroButtons) }
+    var buttons by remember { mutableStateOf(DefaultShortcutButtons) }
     var lastTriggered by remember { mutableStateOf<String?>(null) }
     var newLabel by remember { mutableStateOf("") }
     var newCommand by remember { mutableStateOf("") }
@@ -110,7 +111,7 @@ fun MacroDeckMonitorScreen(
                     MacroDeckButton(
                         id = obj.optString("id"),
                         label = obj.optString("label"),
-                        icon = obj.optString("icon", "BTN"),
+                        icon = obj.optString("icon", "•"),
                         colorHex = obj.optString("color", "#2563EB"),
                         command = obj.optString("command"),
                         row = obj.optInt("row", 0),
@@ -122,7 +123,7 @@ fun MacroDeckMonitorScreen(
         }
     }
 
-    fun triggerMacro(btn: MacroDeckButton) {
+    fun triggerShortcut(btn: MacroDeckButton) {
         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
         lastTriggered = btn.label
         bridge.sendJson(FeatureModuleIds.M11_MACRO_DECK_MONITOR, "macro_trigger") {
@@ -156,121 +157,108 @@ fun MacroDeckMonitorScreen(
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
             .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        ModuleHeaderBanner(
-            moduleCode = "M11 · MACRO DECK & MONITOR",
-            title = "Makro Deck & Fedora Sistem Monitörü",
-            description = "Dokunsal titreşimli özelleştirilebilir Fedora makro tuşları ve canlı CPU/RAM/Disk/Sıcaklık telemetrisi.",
-            statusLabel = if (stats.liveReceived) "Canlı Telemetri" else "Hazır",
-            isActive = stats.liveReceived,
-        )
-
-        // Live Fedora telemetry cards
-        FeatureCard(
-            title = "Canlı Fedora Sistem Monitörü",
+        CleanCard(
+            title = "Sistem Durumu",
             subtitle = if (stats.liveReceived) {
-                "Çalışma süresi: ${formatUptime(stats.uptimeSecs)}"
+                "Açık kalma süresi: ${formatUptime(stats.uptimeSecs)}"
             } else {
-                "Fedora roasd-daemon'dan 2 saniyelik sistem telemetrisi bekleniyor"
+                "Bilgisayardan durum bilgisi bekleniyor"
+            },
+            trailing = {
+                CleanStatusPill(
+                    label = if (stats.liveReceived) "Canlı" else "Beklemede",
+                    active = stats.liveReceived,
+                )
             },
         ) {
             val ramRatio = (stats.ramUsedMb.toFloat() / stats.ramTotalMb.toFloat()).coerceIn(0f, 1f)
             val diskRatio = (stats.diskUsedGb / stats.diskTotalGb).coerceIn(0f, 1f)
 
-            TelemetryBar(
-                label = "CPU Kullanımı",
-                valueText = "${"%.1f".format(stats.cpuPercent)}%" +
-                    (stats.cpuTempC?.let { "  •  ${"%.1f".format(it)}°C" } ?: ""),
+            SystemMetricRow(
+                label = "İşlemci",
+                valueText = "${"%.0f".format(stats.cpuPercent)}%" +
+                    (stats.cpuTempC?.let { " · ${"%.0f".format(it)}°C" } ?: ""),
                 progress = (stats.cpuPercent / 100f).coerceIn(0f, 1f),
             )
-            TelemetryBar(
-                label = "RAM Bellek",
-                valueText = "${"%.1f".format(stats.ramUsedMb / 1024f)} / ${"%.1f".format(stats.ramTotalMb / 1024f)} GB",
+            SystemMetricRow(
+                label = "Bellek",
+                valueText = "${"%.1f".format(stats.ramUsedMb / 1024f)} / ${"%.0f".format(stats.ramTotalMb / 1024f)} GB",
                 progress = ramRatio,
             )
-            TelemetryBar(
-                label = "Disk Alanı",
-                valueText = "${"%.1f".format(stats.diskUsedGb)} / ${"%.0f".format(stats.diskTotalGb)} GB",
+            SystemMetricRow(
+                label = "Depolama",
+                valueText = "${"%.0f".format(stats.diskUsedGb)} / ${"%.0f".format(stats.diskTotalGb)} GB",
                 progress = diskRatio,
             )
         }
 
-        // Tactile Macro Deck 3-column grid
-        FeatureCard(
-            title = "Dokunmatik Makro Deck",
-            subtitle = lastTriggered?.let { "Son tetiklenen: $it" } ?: "Bir tuşa dokunarak Fedora komutunu çalıştırın",
+        CleanCard(
+            title = "Hızlı Kısayollar",
+            subtitle = lastTriggered?.let { "Son çalıştırılan: $it" } ?: "Tek dokunuşla bilgisayarda çalıştırın",
         ) {
-            buttons.chunked(3).forEach { rowButtons ->
+            buttons.chunked(2).forEach { rowButtons ->
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     rowButtons.forEach { btn ->
-                        val tileColor = parseHexColorOrDefault(btn.colorHex, MaterialTheme.colorScheme.primary)
-                        Card(
+                        Surface(
                             modifier = Modifier
                                 .weight(1f)
-                                .height(92.dp),
-                            onClick = { triggerMacro(btn) },
-                            shape = RoundedCornerShape(18.dp),
-                            colors = CardDefaults.cardColors(containerColor = tileColor.copy(alpha = 0.18f)),
+                                .height(64.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable { triggerShortcut(btn) },
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
                         ) {
-                            Column(
+                            Row(
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .padding(10.dp),
-                                verticalArrangement = Arrangement.SpaceBetween,
-                                horizontalAlignment = Alignment.Start,
+                                    .padding(horizontal = 14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
-                                Surface(
-                                    shape = RoundedCornerShape(8.dp),
-                                    color = tileColor.copy(alpha = 0.28f),
-                                ) {
-                                    Text(
-                                        text = btn.icon,
-                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = FontWeight.Bold,
-                                        color = tileColor,
-                                    )
-                                }
                                 Text(
                                     text = btn.label,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.SemiBold,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MaterialTheme.colorScheme.onSurface,
                                     maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
                         }
                     }
-                    repeat(3 - rowButtons.size) {
+                    if (rowButtons.size == 1) {
                         Spacer(modifier = Modifier.weight(1f))
                     }
                 }
             }
         }
 
-        // Add custom macro button
-        FeatureCard(
-            title = "Yeni Makro Tuşu Ekle",
-            subtitle = "Yeni kısayolu Fedora'daki macro_deck_layout ile senkronize eder",
+        CleanCard(
+            title = "Yeni Kısayol Ekle",
+            subtitle = "Sık kullandığınız bir komutu kısayol olarak kaydedin",
         ) {
             OutlinedTextField(
                 value = newLabel,
                 onValueChange = { newLabel = it },
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
-                label = { Text("Tuş Etiketi (örn. VS Code)") },
+                label = { Text("Kısayol adı") },
             )
             OutlinedTextField(
                 value = newCommand,
                 onValueChange = { newCommand = it },
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
-                label = { Text("Fedora Komutu (örn. code ~)") },
+                label = { Text("Komut") },
             )
-            Button(
+            CleanActionButton(
+                label = "Ekle",
                 modifier = Modifier.fillMaxWidth(),
                 enabled = newLabel.isNotBlank() && newCommand.isNotBlank(),
                 onClick = {
@@ -278,42 +266,46 @@ fun MacroDeckMonitorScreen(
                     val next = MacroDeckButton(
                         id = "custom_${System.currentTimeMillis()}",
                         label = newLabel.trim(),
-                        icon = newLabel.trim().take(3).uppercase(),
-                        colorHex = "#0EA5E9",
+                        icon = newLabel.trim().take(2).uppercase(),
+                        colorHex = "#2563EB",
                         command = newCommand.trim(),
-                        row = idx / 3,
-                        col = idx % 3,
+                        row = idx / 2,
+                        col = idx % 2,
                     )
                     syncLayout(buttons + next)
                     newLabel = ""
                     newCommand = ""
                 },
-            ) {
-                Text("Makro Ekle ve Senkronize Et")
-            }
+            )
         }
     }
 }
 
 @Composable
-private fun TelemetryBar(label: String, valueText: String, progress: Float) {
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+private fun SystemMetricRow(label: String, valueText: String, progress: Float) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Text(label, style = MaterialTheme.typography.labelMedium)
             Text(
-                valueText,
-                style = MaterialTheme.typography.labelMedium,
+                text = label,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Text(
+                text = valueText,
+                style = MaterialTheme.typography.labelLarge,
                 fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
         LinearProgressIndicator(
             progress = { progress },
             modifier = Modifier
                 .fillMaxWidth()
-                .height(8.dp),
+                .height(6.dp)
+                .clip(RoundedCornerShape(4.dp)),
         )
     }
 }
@@ -322,10 +314,4 @@ private fun formatUptime(secs: Long): String {
     val hours = secs / 3600
     val mins = (secs % 3600) / 60
     return "${hours}s ${mins}dk"
-}
-
-private fun parseHexColorOrDefault(hex: String, fallback: Color): Color {
-    return runCatching {
-        Color(android.graphics.Color.parseColor(hex))
-    }.getOrDefault(fallback)
 }

@@ -82,14 +82,11 @@ data class TransportStatus(
     val rttMs: Float = 0f,
     val jitterMs: Float = 0f,
     val discoveredPeers: List<DiscoveredPeer> = emptyList(),
-    val statusMessage: String = "Hazır — Fedora bekleniyor"
+    val statusMessage: String = "Bağlantı bekleniyor"
 )
 
 /**
- * Module M01: Multi-Transport Failover Manager.
- * Priority order: Wi-Fi LAN (NsdManager mDNS + UDP 47890 -> TCP 47891)
- * -> USB-ADB (127.0.0.1:47891 via `adb reverse`)
- * -> Bluetooth RFCOMM fallback.
+ * Multi-Transport Failover Manager (Wi-Fi LAN -> USB -> Bluetooth).
  */
 class M01TransportManager(
     private val context: Context,
@@ -143,23 +140,20 @@ class M01TransportManager(
     }
 
     fun start() {
-        startNsdDiscovery()
-        startUdpDiscoveryLoop()
-        startHeartbeatLoop()
-        startAutoFailoverLoop()
+        runCatching { startNsdDiscovery() }
+        runCatching { startUdpDiscoveryLoop() }
+        runCatching { startHeartbeatLoop() }
+        runCatching { startAutoFailoverLoop() }
     }
 
     fun stop() {
-        autoFailoverJob?.cancel()
-        heartbeatJob?.cancel()
-        udpDiscoveryJob?.cancel()
-        stopNsdDiscovery()
-        disconnectInternal("Durduruldu")
+        runCatching { autoFailoverJob?.cancel() }
+        runCatching { heartbeatJob?.cancel() }
+        runCatching { udpDiscoveryJob?.cancel() }
+        runCatching { stopNsdDiscovery() }
+        runCatching { disconnectInternal("Bağlantı kapatıldı") }
     }
 
-    /**
-     * Connects explicitly to a host/port (e.g. from M20 QR pairing or manual selection).
-     */
     suspend fun connectTcp(
         host: String,
         port: Int = RoasdPorts.CONTROL_TLS_TCP,
@@ -169,15 +163,16 @@ class M01TransportManager(
             TransportKind.WifiLan
         }
     ): Boolean = withContext(Dispatchers.IO) {
+        if (host.isBlank() || port !in 1..65535) return@withContext false
         try {
             val socket = Socket()
             socket.tcpNoDelay = true
             socket.keepAlive = true
-            socket.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
+            socket.connect(InetSocketAddress(host.trim(), port), CONNECT_TIMEOUT_MS)
 
             val channel = ActiveChannel(
                 transport = transport,
-                host = host,
+                host = host.trim(),
                 port = port,
                 input = socket.getInputStream(),
                 output = socket.getOutputStream(),
@@ -185,71 +180,63 @@ class M01TransportManager(
             )
             attachChannel(channel)
             true
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             _status.update {
-                it.copy(statusMessage = "${transport.label} ($host:$port) bağlanamadı: ${e.message}")
+                it.copy(statusMessage = "${transport.label} ile bağlanılamadı")
             }
             false
         }
     }
 
-    /**
-     * Attempts USB-ADB reverse tunnel (`adb reverse tcp:47891 tcp:47891`).
-     */
     suspend fun connectUsbAdb(): Boolean =
         connectTcp("127.0.0.1", RoasdPorts.CONTROL_TLS_TCP, TransportKind.UsbAdb)
 
-    /**
-     * Attempts Bluetooth RFCOMM socket fallback to a paired Fedora host.
-     */
     suspend fun connectBluetoothRfcomm(preferredMac: String? = null): Boolean = withContext(Dispatchers.IO) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-            ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            _status.update { it.copy(statusMessage = "Bluetooth RFCOMM için BLUETOOTH_CONNECT izni gerekli") }
-            return@withContext false
-        }
-
-        val btManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
-        val adapter: BluetoothAdapter = btManager?.adapter ?: run {
-            _status.update { it.copy(statusMessage = "Bluetooth adaptörü bulunamadı") }
-            return@withContext false
-        }
-
-        if (!adapter.isEnabled) {
-            _status.update { it.copy(statusMessage = "Bluetooth kapalı") }
-            return@withContext false
-        }
-
-        val bonded = try {
-            adapter.bondedDevices.orEmpty()
-        } catch (_: SecurityException) {
-            emptySet()
-        }
-
-        val target = bonded.firstOrNull { dev ->
-            if (!preferredMac.isNullOrBlank()) {
-                dev.address.equals(preferredMac, ignoreCase = true)
-            } else {
-                val hasRoasdUuid = runCatching {
-                    dev.uuids?.any { it.uuid == ROASD_RFCOMM_UUID } == true
-                }.getOrDefault(false)
-                val n = dev.name.orEmpty().lowercase()
-                hasRoasdUuid ||
-                    n.contains("fedora") ||
-                    n.contains("linux") ||
-                    n.contains("roasd") ||
-                    n.contains("desktop") ||
-                    n.contains("laptop") ||
-                    n.contains("workstation")
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                _status.update { it.copy(statusMessage = "Bluetooth izni gerekli") }
+                return@withContext false
             }
-        } ?: run {
-            _status.update { it.copy(statusMessage = "Roasd uyumlu eşleştirilmiş Bluetooth host bulunamadı (Wi-Fi/USB bekleniyor)") }
-            return@withContext false
-        }
 
-        try {
+            val btManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+            val adapter: BluetoothAdapter = btManager?.adapter ?: run {
+                _status.update { it.copy(statusMessage = "Bluetooth kullanılamıyor") }
+                return@withContext false
+            }
+
+            if (!adapter.isEnabled) {
+                _status.update { it.copy(statusMessage = "Bluetooth kapalı") }
+                return@withContext false
+            }
+
+            val bonded = runCatching { adapter.bondedDevices.orEmpty() }.getOrDefault(emptySet())
+
+            val target = bonded.firstOrNull { dev ->
+                runCatching {
+                    if (!preferredMac.isNullOrBlank()) {
+                        dev.address.equals(preferredMac, ignoreCase = true)
+                    } else {
+                        val hasRoasdUuid = runCatching {
+                            dev.uuids?.any { it.uuid == ROASD_RFCOMM_UUID } == true
+                        }.getOrDefault(false)
+                        val n = dev.name.orEmpty().lowercase()
+                        hasRoasdUuid ||
+                            n.contains("fedora") ||
+                            n.contains("linux") ||
+                            n.contains("roasd") ||
+                            n.contains("desktop") ||
+                            n.contains("laptop") ||
+                            n.contains("workstation")
+                    }
+                }.getOrDefault(false)
+            } ?: run {
+                _status.update { it.copy(statusMessage = "Bağlantı bekleniyor") }
+                return@withContext false
+            }
+
             val socket: BluetoothSocket = target.createRfcommSocketToServiceRecord(ROASD_RFCOMM_UUID)
             socket.connect()
             val channel = ActiveChannel(
@@ -262,20 +249,12 @@ class M01TransportManager(
             )
             attachChannel(channel)
             true
-        } catch (e: Exception) {
-            _status.update {
-                it.copy(statusMessage = "Bluetooth RFCOMM bağlanamadı: ${e.message}")
-            }
+        }.getOrElse {
+            _status.update { it.copy(statusMessage = "Bluetooth ile bağlanılamadı") }
             false
         }
     }
 
-    /**
-     * Executes automatic multi-transport failover in priority order:
-     * 1. Wi-Fi LAN discovered peers
-     * 2. USB-ADB loopback (`127.0.0.1:47891`)
-     * 3. Bluetooth RFCOMM fallback
-     */
     suspend fun attemptFailover(preferred: TransportKind? = null): Boolean {
         val order = when (preferred) {
             TransportKind.UsbAdb -> listOf(TransportKind.UsbAdb, TransportKind.WifiLan, TransportKind.BluetoothRfcomm)
@@ -284,43 +263,42 @@ class M01TransportManager(
         }
 
         for (candidate in order) {
-            when (candidate) {
-                TransportKind.WifiLan -> {
-                    val peer = peersMap.values.maxByOrNull { it.lastSeenMs }
-                    if (peer != null && connectTcp(peer.host, peer.port, TransportKind.WifiLan)) {
-                        return true
+            val ok = runCatching {
+                when (candidate) {
+                    TransportKind.WifiLan -> {
+                        val peer = peersMap.values.maxByOrNull { it.lastSeenMs }
+                        peer != null && connectTcp(peer.host, peer.port, TransportKind.WifiLan)
                     }
+                    TransportKind.UsbAdb -> connectUsbAdb()
+                    TransportKind.BluetoothRfcomm -> connectBluetoothRfcomm()
+                    TransportKind.BluetoothBle -> false
                 }
-                TransportKind.UsbAdb -> {
-                    if (connectUsbAdb()) return true
-                }
-                TransportKind.BluetoothRfcomm -> {
-                    if (connectBluetoothRfcomm()) return true
-                }
-                TransportKind.BluetoothBle -> Unit
-            }
+            }.getOrDefault(false)
+            if (ok) return true
         }
         return false
     }
 
     suspend fun requestTransportSwitch(preferred: TransportKind, reason: String) {
-        _status.update { it.copy(preferredTransport = preferred) }
-        sendEnvelope(
-            Envelope.create(
-                module = ModuleId.M01MultiTransport,
-                sourceDevice = localDeviceProvider().deviceId,
-                payload = Payload.of(
-                    PayloadTypes.TRANSPORT_SWITCH_REQUEST,
-                    TransportSwitchRequestData(preferred = preferred, reason = reason)
+        runCatching {
+            _status.update { it.copy(preferredTransport = preferred) }
+            sendEnvelope(
+                Envelope.create(
+                    module = ModuleId.M01MultiTransport,
+                    sourceDevice = localDeviceProvider().deviceId,
+                    payload = Payload.of(
+                        PayloadTypes.TRANSPORT_SWITCH_REQUEST,
+                        TransportSwitchRequestData(preferred = preferred, reason = reason)
+                    )
                 )
             )
-        )
-        disconnectInternal("${preferred.label} taşıyıcısına geçiliyor...")
-        attemptFailover(preferred)
+            disconnectInternal("${preferred.label} bağlantısına geçiliyor...")
+            attemptFailover(preferred)
+        }
     }
 
     suspend fun sendEnvelope(envelope: Envelope): Boolean {
-        val frame = FrameCodec.fromEnvelope(envelope)
+        val frame = runCatching { FrameCodec.fromEnvelope(envelope) }.getOrNull() ?: return false
         return sendFrame(frame)
     }
 
@@ -330,14 +308,14 @@ class M01TransportManager(
             try {
                 FrameCodec.writeTo(frame, channel.output)
                 true
-            } catch (e: Exception) {
-                disconnectInternal("Gönderim hatası: ${e.message}")
+            } catch (_: Exception) {
+                disconnectInternal("Bağlantı kesildi")
                 false
             }
         }
     }
 
-    suspend fun sendPingNow(): Boolean {
+    suspend fun sendPingNow(): Boolean = runCatching {
         val seq = pingSequence.incrementAndGet()
         val now = System.currentTimeMillis()
         pendingPings[seq] = now
@@ -346,70 +324,77 @@ class M01TransportManager(
             sourceDevice = localDeviceProvider().deviceId,
             payload = Payload.of(PayloadTypes.PING, PingData(seq = seq, sentUnixMs = now))
         )
-        return sendEnvelope(env)
-    }
+        sendEnvelope(env)
+    }.getOrDefault(false)
 
     suspend fun handleIncomingControl(envelope: Envelope) {
-        when (envelope.payload.type) {
-            PayloadTypes.HELLO -> {
-                runCatching { envelope.payload.decodeData<DeviceInfo>() }.onSuccess { peer ->
-                    _status.update {
-                        it.copy(
-                            peerDevice = peer,
-                            statusMessage = "${peer.name} bağlı (${it.activeTransport.label})"
-                        )
+        runCatching {
+            when (envelope.payload.type) {
+                PayloadTypes.HELLO -> {
+                    runCatching { envelope.payload.decodeData<DeviceInfo>() }.onSuccess { peer ->
+                        _status.update {
+                            it.copy(
+                                peerDevice = peer,
+                                statusMessage = "${peer.name} · ${it.activeTransport.label}"
+                            )
+                        }
                     }
                 }
-            }
-            PayloadTypes.PING -> {
-                runCatching { envelope.payload.decodeData<PingData>() }.onSuccess { ping ->
-                    val pong = Envelope.create(
-                        module = ModuleId.M01MultiTransport,
-                        sourceDevice = localDeviceProvider().deviceId,
-                        targetDevice = envelope.sourceDevice,
-                        payload = Payload.of(
-                            PayloadTypes.PONG,
-                            PongData(
-                                seq = ping.seq,
-                                sentUnixMs = ping.sentUnixMs,
-                                recvUnixMs = System.currentTimeMillis()
+                PayloadTypes.PING -> {
+                    runCatching { envelope.payload.decodeData<PingData>() }.onSuccess { ping ->
+                        val pong = Envelope.create(
+                            module = ModuleId.M01MultiTransport,
+                            sourceDevice = localDeviceProvider().deviceId,
+                            targetDevice = envelope.sourceDevice,
+                            payload = Payload.of(
+                                PayloadTypes.PONG,
+                                PongData(
+                                    seq = ping.seq,
+                                    sentUnixMs = ping.sentUnixMs,
+                                    recvUnixMs = System.currentTimeMillis()
+                                )
                             )
                         )
-                    )
-                    sendEnvelope(pong)
+                        sendEnvelope(pong)
+                    }
                 }
-            }
-            PayloadTypes.PONG -> {
-                runCatching { envelope.payload.decodeData<PongData>() }.onSuccess { pong ->
-                    recordPong(pong)
+                PayloadTypes.PONG -> {
+                    runCatching { envelope.payload.decodeData<PongData>() }.onSuccess { pong ->
+                        recordPong(pong)
+                    }
                 }
-            }
-            PayloadTypes.TRANSPORT_SWITCH_REQUEST -> {
-                runCatching { envelope.payload.decodeData<TransportSwitchRequestData>() }.onSuccess { req ->
-                    scope.launch { attemptFailover(req.preferred) }
+                PayloadTypes.TRANSPORT_SWITCH_REQUEST -> {
+                    runCatching { envelope.payload.decodeData<TransportSwitchRequestData>() }.onSuccess { req ->
+                        scope.launch { attemptFailover(req.preferred) }
+                    }
+                    Unit
                 }
+                else -> Unit
             }
+            Unit
         }
     }
 
     fun recordPong(pong: PongData, nowMs: Long = System.currentTimeMillis()) {
-        lastPongAtMs = nowMs
-        val sentAt = pendingPings.remove(pong.seq) ?: pong.sentUnixMs
-        val rtt = (nowMs - sentAt).coerceAtLeast(0L).toFloat()
-        val (avgRtt, jitter) = synchronized(rttSamples) {
-            rttSamples.addLast(rtt)
-            while (rttSamples.size > MAX_RTT_SAMPLES) {
-                rttSamples.removeFirst()
+        runCatching {
+            lastPongAtMs = nowMs
+            val sentAt = pendingPings.remove(pong.seq) ?: pong.sentUnixMs
+            val rtt = (nowMs - sentAt).coerceAtLeast(0L).toFloat()
+            val (avgRtt, jitter) = synchronized(rttSamples) {
+                rttSamples.addLast(rtt)
+                while (rttSamples.size > MAX_RTT_SAMPLES) {
+                    rttSamples.removeFirst()
+                }
+                val mean = rttSamples.average().toFloat()
+                val jit = if (rttSamples.size >= 2) {
+                    rttSamples.zipWithNext { a, b -> abs(b - a) }.average().toFloat()
+                } else {
+                    0f
+                }
+                mean to jit
             }
-            val mean = rttSamples.average().toFloat()
-            val jit = if (rttSamples.size >= 2) {
-                rttSamples.zipWithNext { a, b -> abs(b - a) }.average().toFloat()
-            } else {
-                0f
-            }
-            mean to jit
+            _status.update { it.copy(rttMs = avgRtt, jitterMs = jitter) }
         }
-        _status.update { it.copy(rttMs = avgRtt, jitterMs = jitter) }
     }
 
     fun triggerUdpDiscoveryBroadcast() {
@@ -439,7 +424,7 @@ class M01TransportManager(
     }
 
     private fun attachChannel(channel: ActiveChannel) {
-        disconnectInternal("Yeni bağlantıya geçiliyor")
+        disconnectInternal("Bağlanılıyor...")
         activeConnection = channel
         lastPongAtMs = System.currentTimeMillis()
         _status.update {
@@ -448,46 +433,48 @@ class M01TransportManager(
                 activeTransport = channel.transport,
                 peerHost = channel.host,
                 peerPort = channel.port,
-                statusMessage = "${channel.transport.label} üzerinden bağlı (${channel.host})"
+                statusMessage = "${channel.transport.label} ile bağlı"
             )
         }
 
-        // Send Hello immediately
         scope.launch {
-            sendEnvelope(
-                Envelope.create(
-                    module = ModuleId.M01MultiTransport,
-                    sourceDevice = localDeviceProvider().deviceId,
-                    payload = Payload.of(PayloadTypes.HELLO, localDeviceProvider())
+            runCatching {
+                sendEnvelope(
+                    Envelope.create(
+                        module = ModuleId.M01MultiTransport,
+                        sourceDevice = localDeviceProvider().deviceId,
+                        payload = Payload.of(PayloadTypes.HELLO, localDeviceProvider())
+                    )
                 )
-            )
-            sendPingNow()
+                sendPingNow()
+            }
         }
 
-        // Start reader loop
         readerJob = scope.launch(Dispatchers.IO) {
             try {
                 while (isActive && activeConnection === channel) {
                     val frame = FrameCodec.readFrom(channel.input)
                     if (frame.kind == com.roasd.mobile.core.FrameKind.JsonEnvelope) {
-                        val envelope = FrameCodec.toEnvelope(frame)
-                        onEnvelopeReceived(envelope)
+                        val envelope = runCatching { FrameCodec.toEnvelope(frame) }.getOrNull()
+                        if (envelope != null) {
+                            runCatching { onEnvelopeReceived(envelope) }
+                        }
                     }
                 }
             } catch (_: CancellationException) {
                 // normal shutdown
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 if (activeConnection === channel) {
-                    disconnectInternal("Bağlantı koptu: ${e.message ?: "EOF"}")
+                    disconnectInternal("Bağlantı kesildi")
                 }
             }
         }
     }
 
     private fun disconnectInternal(reason: String) {
-        readerJob?.cancel()
+        runCatching { readerJob?.cancel() }
         readerJob = null
-        activeConnection?.close()
+        runCatching { activeConnection?.close() }
         activeConnection = null
         _status.update {
             it.copy(
@@ -500,10 +487,12 @@ class M01TransportManager(
     private fun startNsdDiscovery() {
         runCatching {
             val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-            multicastLock = wifiManager?.createMulticastLock("roasd_mdns_lock")?.apply {
-                setReferenceCounted(true)
-                acquire()
-            }
+            multicastLock = runCatching {
+                wifiManager?.createMulticastLock("roasd_mdns_lock")?.apply {
+                    setReferenceCounted(true)
+                    acquire()
+                }
+            }.getOrNull()
 
             val manager = context.getSystemService(Context.NSD_SERVICE) as? NsdManager ?: return
             nsdManager = manager
@@ -515,29 +504,35 @@ class M01TransportManager(
                 override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
 
                 override fun onServiceFound(serviceInfo: NsdServiceInfo) {
-                    @Suppress("DEPRECATION")
-                    manager.resolveService(serviceInfo, object : NsdManager.ResolveListener {
-                        override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {}
-                        override fun onServiceResolved(resolved: NsdServiceInfo) {
-                            @Suppress("DEPRECATION")
-                            val host = resolved.host?.hostAddress ?: return
-                            val port = resolved.port.takeIf { it > 0 } ?: RoasdPorts.CONTROL_TLS_TCP
-                            registerDiscoveredPeer(
-                                DiscoveredPeer(
-                                    deviceId = resolved.serviceName,
-                                    name = resolved.serviceName,
-                                    host = host,
-                                    port = port,
-                                    source = "mdns"
-                                )
-                            )
-                        }
-                    })
+                    runCatching {
+                        @Suppress("DEPRECATION")
+                        manager.resolveService(serviceInfo, object : NsdManager.ResolveListener {
+                            override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {}
+                            override fun onServiceResolved(resolved: NsdServiceInfo) {
+                                runCatching {
+                                    @Suppress("DEPRECATION")
+                                    val host = resolved.host?.hostAddress ?: return
+                                    val port = resolved.port.takeIf { it > 0 } ?: RoasdPorts.CONTROL_TLS_TCP
+                                    registerDiscoveredPeer(
+                                        DiscoveredPeer(
+                                            deviceId = resolved.serviceName,
+                                            name = resolved.serviceName,
+                                            host = host,
+                                            port = port,
+                                            source = "mdns"
+                                        )
+                                    )
+                                }
+                            }
+                        })
+                    }
                 }
 
                 override fun onServiceLost(serviceInfo: NsdServiceInfo) {
-                    peersMap.remove(serviceInfo.serviceName)
-                    publishPeers()
+                    runCatching {
+                        peersMap.remove(serviceInfo.serviceName)
+                        publishPeers()
+                    }
                 }
             }
             nsdListener = listener
@@ -578,7 +573,7 @@ class M01TransportManager(
                         val packet = DatagramPacket(buf, buf.size)
                         socket.receive(packet)
                         val raw = String(packet.data, 0, packet.length, Charsets.UTF_8).trim()
-                        val senderIp = packet.address.hostAddress ?: continue
+                        val senderIp = packet.address?.hostAddress ?: continue
                         val localId = localDeviceProvider().deviceId
                         runCatching {
                             val beacon = RoasdJson.codec.decodeFromString(DiscoveryBeacon.serializer(), raw)
@@ -597,12 +592,14 @@ class M01TransportManager(
                         }
                     } catch (_: java.net.SocketTimeoutException) {
                         // periodic timeout is expected
+                    } catch (_: Exception) {
+                        // ignore transient receive errors
                     }
                 }
             } catch (_: CancellationException) {
                 // normal shutdown
             } catch (_: Exception) {
-                // UDP port may be busy or network unavailable; fallback continues via ADB/BT
+                // UDP port may be busy or network unavailable; fallback continues via USB/BT
             } finally {
                 runCatching { socket?.close() }
             }
@@ -613,13 +610,15 @@ class M01TransportManager(
         heartbeatJob = scope.launch(Dispatchers.IO) {
             while (isActive) {
                 delay(HEARTBEAT_INTERVAL_MS)
-                if (activeConnection != null) {
-                    val now = System.currentTimeMillis()
-                    if (lastPongAtMs > 0L && now - lastPongAtMs > HEARTBEAT_TIMEOUT_MS) {
-                        disconnectInternal("Heartbeat zaman aşımı — yedek taşıyıcı deneniyor")
-                        attemptFailover(_status.value.preferredTransport)
-                    } else {
-                        sendPingNow()
+                runCatching {
+                    if (activeConnection != null) {
+                        val now = System.currentTimeMillis()
+                        if (lastPongAtMs > 0L && now - lastPongAtMs > HEARTBEAT_TIMEOUT_MS) {
+                            disconnectInternal("Yeniden bağlanılıyor...")
+                            attemptFailover(_status.value.preferredTransport)
+                        } else {
+                            sendPingNow()
+                        }
                     }
                 }
             }
@@ -630,8 +629,10 @@ class M01TransportManager(
         autoFailoverJob = scope.launch(Dispatchers.IO) {
             delay(1500)
             while (isActive) {
-                if (activeConnection == null) {
-                    attemptFailover(_status.value.preferredTransport)
+                runCatching {
+                    if (activeConnection == null) {
+                        attemptFailover(_status.value.preferredTransport)
+                    }
                 }
                 delay(8000)
             }

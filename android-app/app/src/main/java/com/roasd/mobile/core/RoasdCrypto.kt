@@ -80,11 +80,11 @@ object RoasdCrypto {
      * Loads or creates the device's persistent Ed25519 keypair.
      * The 32-byte private seed is encrypted at rest with an Android KeyStore AES-256-GCM key.
      */
-    fun loadOrCreateIdentity(context: Context): DeviceIdentityKey {
+    fun loadOrCreateIdentity(context: Context): DeviceIdentityKey = runCatching {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val deviceId = prefs.getString(KEY_DEVICE_ID, null)
             ?: "s24fe-${UUID.randomUUID().toString().take(8)}".also {
-                prefs.edit().putString(KEY_DEVICE_ID, it).apply()
+                runCatching { prefs.edit().putString(KEY_DEVICE_ID, it).apply() }
             }
 
         val wrappedB64 = prefs.getString(KEY_SEED_WRAPPED, null)
@@ -112,17 +112,21 @@ object RoasdCrypto {
         }
 
         val created = generateEphemeralIdentity(deviceId)
-        val editor = prefs.edit()
-        val wrapped = runCatching { wrapWithKeystore(created.seed) }.getOrNull()
-        if (wrapped != null) {
-            editor.putString(KEY_SEED_WRAPPED, Base64.getEncoder().encodeToString(wrapped.first))
-            editor.putString(KEY_SEED_IV, Base64.getEncoder().encodeToString(wrapped.second))
-            editor.remove(KEY_SEED_FALLBACK)
-        } else {
-            editor.putString(KEY_SEED_FALLBACK, Base64.getEncoder().encodeToString(created.seed))
+        runCatching {
+            val editor = prefs.edit()
+            val wrapped = runCatching { wrapWithKeystore(created.seed) }.getOrNull()
+            if (wrapped != null) {
+                editor.putString(KEY_SEED_WRAPPED, Base64.getEncoder().encodeToString(wrapped.first))
+                editor.putString(KEY_SEED_IV, Base64.getEncoder().encodeToString(wrapped.second))
+                editor.remove(KEY_SEED_FALLBACK)
+            } else {
+                editor.putString(KEY_SEED_FALLBACK, Base64.getEncoder().encodeToString(created.seed))
+            }
+            editor.apply()
         }
-        editor.apply()
-        return created
+        created
+    }.getOrElse {
+        generateEphemeralIdentity()
     }
 
     /**

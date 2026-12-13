@@ -46,6 +46,18 @@ pub async fn run_envelope_router(state: Arc<DaemonState>) {
             }
             Ok(DaemonEvent::TransportChanged { transport, peer_id, latency_ms }) => {
                 debug!(?transport, ?peer_id, latency_ms, "Transport link updated");
+                if peer_id.is_none() {
+                    let mut peer = state.connected_peer.write().await;
+                    if peer.take().is_some() {
+                        info!("Cleared disconnected peer from daemon state");
+                    }
+                } else {
+                    let live = state.transport.connected_peer_info().await;
+                    let mut peer = state.connected_peer.write().await;
+                    if live.is_some() {
+                        *peer = live;
+                    }
+                }
             }
             Ok(_) => {}
             Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {

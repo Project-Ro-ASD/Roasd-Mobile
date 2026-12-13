@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.util.Base64
 import java.util.UUID
@@ -35,7 +36,7 @@ data class ClipboardHistoryItem(
 )
 
 /**
- * Pure privacy filter blocking Android 13+ `EXTRA_IS_SENSITIVE` items, password manager secrets,
+ * Pure privacy filter blocking Android 13+ sensitive items, password manager secrets,
  * private keys, API keys, and bearer tokens from leaving the phone over LAN.
  */
 object ClipboardPrivacyFilter {
@@ -71,7 +72,6 @@ object ClipboardPrivacyFilter {
         if (candidate.isEmpty()) return false
         if (secretPatterns.any { it.containsMatchIn(candidate) }) return true
 
-        // High-complexity single-token password heuristic (16..64 chars, no whitespace, 3+ char classes)
         if (candidate.length in 16..64 && !candidate.any { it.isWhitespace() } && !candidate.startsWith("http")) {
             val hasUpper = candidate.any { it.isUpperCase() }
             val hasLower = candidate.any { it.isLowerCase() }
@@ -85,7 +85,7 @@ object ClipboardPrivacyFilter {
 }
 
 /**
- * Pure 20-item deduplicated ring buffer backing M05 Smart Clipboard history.
+ * Pure 20-item deduplicated ring buffer backing Smart Clipboard history.
  */
 class ClipboardHistoryBuffer(private val maxItems: Int = 20) {
     private val items = ArrayDeque<ClipboardHistoryItem>()
@@ -115,7 +115,7 @@ class ClipboardHistoryBuffer(private val maxItems: Int = 20) {
 }
 
 /**
- * Module M05: Smart Rich Clipboard (Text + Image, 20-item history, Android 13+ EXTRA_IS_SENSITIVE privacy shield).
+ * Smart Rich Clipboard (Text + Image, 20-item history, automatic password hiding).
  */
 class M05SmartClipboard(
     private val context: Context,
@@ -129,7 +129,7 @@ class M05SmartClipboard(
     }
 
     private val clipboardManager: ClipboardManager? by lazy {
-        context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        runCatching { context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager }.getOrNull()
     }
 
     private val historyBuffer = ClipboardHistoryBuffer(MAX_HISTORY_ITEMS)
@@ -150,15 +150,15 @@ class M05SmartClipboard(
     private var lastAppliedRemoteAtMs: Long = 0L
 
     private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
-        onLocalClipboardChanged()
+        runCatching { onLocalClipboardChanged() }
     }
 
     fun start() {
-        clipboardManager?.addPrimaryClipChangedListener(clipListener)
+        runCatching { clipboardManager?.addPrimaryClipChangedListener(clipListener) }
     }
 
     fun stop() {
-        clipboardManager?.removePrimaryClipChangedListener(clipListener)
+        runCatching { clipboardManager?.removePrimaryClipChangedListener(clipListener) }
     }
 
     fun setPrivacyFilterEnabled(enabled: Boolean) {
@@ -170,158 +170,188 @@ class M05SmartClipboard(
     }
 
     fun copyAndSyncText(text: String) {
-        val manager = clipboardManager ?: return
-        val clip = ClipData.newPlainText("Roasd Clipboard", text)
-        manager.setPrimaryClip(clip)
+        runCatching {
+            val manager = clipboardManager ?: return
+            val clip = ClipData.newPlainText("Roasd Pano", text)
+            manager.setPrimaryClip(clip)
+        }
     }
 
     fun pushLocalClipManually(text: String) {
-        val sensitive = _privacyFilterEnabled.value && ClipboardPrivacyFilter.isSensitive(text, false)
-        if (sensitive) {
-            _blockedCount.update { it + 1 }
-            _history.value = historyBuffer.add(
-                ClipboardHistoryItem(
-                    mimeType = "text/plain",
-                    text = "•••••• (Gizlilik filtresi engelledi)",
-                    sensitiveBlocked = true
-                )
-            )
-            return
-        }
-        val entry = ClipboardHistoryItem(mimeType = "text/plain", text = text)
-        _history.value = historyBuffer.add(entry)
-        scope.launch(Dispatchers.IO) {
-            sendEnvelope(
-                Envelope.create(
-                    module = ModuleId.M05SmartClipboard,
-                    sourceDevice = localDeviceId(),
-                    payload = Payload.of(
-                        PayloadTypes.CLIPBOARD_UPDATE,
-                        ClipboardUpdateData(
-                            entryId = entry.entryId,
-                            mimeType = "text/plain",
-                            text = text,
-                            sensitive = false
-                        )
+        runCatching {
+            val sensitive = _privacyFilterEnabled.value && ClipboardPrivacyFilter.isSensitive(text, false)
+            if (sensitive) {
+                _blockedCount.update { it + 1 }
+                _history.value = historyBuffer.add(
+                    ClipboardHistoryItem(
+                        mimeType = "text/plain",
+                        text = "•••••• (Gizli içerik korundu)",
+                        sensitiveBlocked = true
                     )
                 )
-            )
+                return
+            }
+            val entry = ClipboardHistoryItem(mimeType = "text/plain", text = text)
+            _history.value = historyBuffer.add(entry)
+            scope.launch(Dispatchers.IO) {
+                runCatching {
+                    sendEnvelope(
+                        Envelope.create(
+                            module = ModuleId.M05SmartClipboard,
+                            sourceDevice = localDeviceId(),
+                            payload = Payload.of(
+                                PayloadTypes.CLIPBOARD_UPDATE,
+                                ClipboardUpdateData(
+                                    entryId = entry.entryId,
+                                    mimeType = "text/plain",
+                                    text = text,
+                                    sensitive = false
+                                )
+                            )
+                        )
+                    )
+                }
+            }
         }
     }
 
     suspend fun handleEnvelope(envelope: Envelope) {
-        if (envelope.payload.type != PayloadTypes.CLIPBOARD_UPDATE) return
-        val data = runCatching { envelope.payload.decodeData<ClipboardUpdateData>() }.getOrNull() ?: return
-        if (data.sensitive && _privacyFilterEnabled.value) {
-            _blockedCount.update { it + 1 }
-            return
-        }
+        runCatching {
+            if (envelope.payload.type != PayloadTypes.CLIPBOARD_UPDATE) return
+            val data = runCatching { envelope.payload.decodeData<ClipboardUpdateData>() }.getOrNull() ?: return
+            if (data.sensitive && _privacyFilterEnabled.value) {
+                _blockedCount.update { it + 1 }
+                return
+            }
 
-        val item = ClipboardHistoryItem(
-            entryId = data.entryId,
-            mimeType = data.mimeType,
-            text = data.text,
-            imageB64 = data.imageB64,
-            fromRemote = true
-        )
-        _history.value = historyBuffer.add(item)
+            val item = ClipboardHistoryItem(
+                entryId = data.entryId,
+                mimeType = data.mimeType,
+                text = data.text,
+                imageB64 = data.imageB64,
+                fromRemote = true
+            )
+            _history.value = historyBuffer.add(item)
 
-        val text = data.text
-        if (!text.isNullOrEmpty()) {
-            lastAppliedRemoteText = text
-            lastAppliedRemoteAtMs = System.currentTimeMillis()
-            val clip = ClipData.newPlainText("Fedora Clipboard", text).apply {
-                if (data.sensitive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    description.extras = PersistableBundle().apply {
-                        putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+            val text = data.text
+            if (!text.isNullOrEmpty()) {
+                lastAppliedRemoteText = text
+                lastAppliedRemoteAtMs = System.currentTimeMillis()
+                val clip = ClipData.newPlainText("Bilgisayar Panosu", text).apply {
+                    if (data.sensitive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        description.extras = PersistableBundle().apply {
+                            putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                        }
                     }
                 }
+                withContext(Dispatchers.Main.immediate) {
+                    runCatching { clipboardManager?.setPrimaryClip(clip) }
+                }
             }
-            clipboardManager?.setPrimaryClip(clip)
         }
     }
 
     private fun onLocalClipboardChanged() {
-        val manager = clipboardManager ?: return
-        val clip = manager.primaryClip ?: return
-        if (clip.itemCount == 0) return
+        runCatching {
+            val manager = clipboardManager ?: return
+            val clip = runCatching { manager.primaryClip }.getOrNull() ?: return
+            if (clip.itemCount == 0) return
 
-        val description = clip.description
-        val androidSensitive = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            description.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE, false) == true
-        } else {
-            description.extras?.getBoolean("android.content.extra.IS_SENSITIVE", false) == true
-        }
+            val description = clip.description ?: return
+            val androidSensitive = runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    description.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE, false) == true
+                } else {
+                    description.extras?.getBoolean("android.content.extra.IS_SENSITIVE", false) == true
+                }
+            }.getOrDefault(false)
 
-        val item = clip.getItemAt(0)
-        val text = item.coerceToText(context)?.toString()
-        val uri = item.uri
+            val item = runCatching { clip.getItemAt(0) }.getOrNull() ?: return
+            val text = runCatching { item.coerceToText(context)?.toString() }.getOrNull()
+            val uri = runCatching { item.uri }.getOrNull()
 
-        // Echo suppression for clipboard content we just received from Fedora
-        if (text != null &&
-            text == lastAppliedRemoteText &&
-            System.currentTimeMillis() - lastAppliedRemoteAtMs < 3000L
-        ) {
-            return
-        }
-
-        if (_privacyFilterEnabled.value && ClipboardPrivacyFilter.isSensitive(text, androidSensitive)) {
-            _blockedCount.update { it + 1 }
-            _history.value = historyBuffer.add(
-                ClipboardHistoryItem(
-                    mimeType = "text/plain",
-                    text = "•••••• (Hassas içerik senkronize edilmedi)",
-                    sensitiveBlocked = true
-                )
-            )
-            return
-        }
-
-        scope.launch(Dispatchers.IO) {
-            val imageB64 = if (uri != null && description.hasMimeType("image/*")) {
-                encodeImageUriToPngB64(uri)
-            } else {
-                null
+            if (text != null &&
+                text == lastAppliedRemoteText &&
+                System.currentTimeMillis() - lastAppliedRemoteAtMs < 3000L
+            ) {
+                return
             }
 
-            if (text.isNullOrEmpty() && imageB64 == null) return@launch
-            val mime = if (imageB64 != null) "image/png" else "text/plain"
-            val entry = ClipboardHistoryItem(
-                mimeType = mime,
-                text = text,
-                imageB64 = imageB64
-            )
-            _history.value = historyBuffer.add(entry)
-
-            sendEnvelope(
-                Envelope.create(
-                    module = ModuleId.M05SmartClipboard,
-                    sourceDevice = localDeviceId(),
-                    payload = Payload.of(
-                        PayloadTypes.CLIPBOARD_UPDATE,
-                        ClipboardUpdateData(
-                            entryId = entry.entryId,
-                            mimeType = mime,
-                            text = text,
-                            imageB64 = imageB64,
-                            sensitive = false
-                        )
+            if (_privacyFilterEnabled.value && ClipboardPrivacyFilter.isSensitive(text, androidSensitive)) {
+                _blockedCount.update { it + 1 }
+                _history.value = historyBuffer.add(
+                    ClipboardHistoryItem(
+                        mimeType = "text/plain",
+                        text = "•••••• (Gizli içerik paylaşılmadı)",
+                        sensitiveBlocked = true
                     )
                 )
-            )
+                return
+            }
+
+            scope.launch(Dispatchers.IO) {
+                runCatching {
+                    val imageB64 = if (uri != null && runCatching { description.hasMimeType("image/*") }.getOrDefault(false)) {
+                        encodeImageUriToPngB64(uri)
+                    } else {
+                        null
+                    }
+
+                    if (text.isNullOrEmpty() && imageB64 == null) return@launch
+                    val mime = if (imageB64 != null) "image/png" else "text/plain"
+                    val entry = ClipboardHistoryItem(
+                        mimeType = mime,
+                        text = text,
+                        imageB64 = imageB64
+                    )
+                    _history.value = historyBuffer.add(entry)
+
+                    sendEnvelope(
+                        Envelope.create(
+                            module = ModuleId.M05SmartClipboard,
+                            sourceDevice = localDeviceId(),
+                            payload = Payload.of(
+                                PayloadTypes.CLIPBOARD_UPDATE,
+                                ClipboardUpdateData(
+                                    entryId = entry.entryId,
+                                    mimeType = mime,
+                                    text = text,
+                                    imageB64 = imageB64,
+                                    sensitive = false
+                                )
+                            )
+                        )
+                    )
+                }
+            }
         }
     }
 
     private fun encodeImageUriToPngB64(uri: android.net.Uri): String? {
-        return runCatching {
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            context.contentResolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, bounds)
+            }
+            val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+            val sampleSize = if (maxDim > 1600) (maxDim / 1600).coerceAtLeast(1) else 1
+            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+
             val bitmap = context.contentResolver.openInputStream(uri)?.use {
-                BitmapFactory.decodeStream(it)
+                BitmapFactory.decodeStream(it, null, decodeOpts)
             } ?: return null
-            val baos = ByteArrayOutputStream()
-            bitmap.compress(Bitmap.CompressFormat.PNG, 90, baos)
-            val bytes = baos.toByteArray()
-            if (bytes.size > MAX_IMAGE_BYTES) null
-            else Base64.getEncoder().encodeToString(bytes)
-        }.getOrNull()
+
+            try {
+                val baos = ByteArrayOutputStream()
+                bitmap.compress(Bitmap.CompressFormat.PNG, 90, baos)
+                val bytes = baos.toByteArray()
+                if (bytes.size > MAX_IMAGE_BYTES) null
+                else Base64.getEncoder().encodeToString(bytes)
+            } finally {
+                runCatching { bitmap.recycle() }
+            }
+        } catch (_: Throwable) {
+            null
+        }
     }
 }

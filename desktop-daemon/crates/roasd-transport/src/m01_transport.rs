@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -365,6 +366,23 @@ pub trait BluetoothBackend: Send + Sync {
     async fn ble_rssi(&self, mac_addr: &str) -> Option<i16>;
 }
 
+async fn run_cli_output(
+    program: &str,
+    args: &[&str],
+    timeout_ms: u64,
+) -> Option<std::process::Output> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    match tokio::time::timeout(Duration::from_millis(timeout_ms), cmd.output()).await {
+        Ok(Ok(out)) => Some(out),
+        _ => None,
+    }
+}
+
 /// BlueZ CLI-backed implementation that safely probes `bluetoothctl` on Fedora Linux.
 #[derive(Debug, Default)]
 pub struct BluezCliBackend;
@@ -372,8 +390,8 @@ pub struct BluezCliBackend;
 #[async_trait]
 impl BluetoothBackend for BluezCliBackend {
     async fn is_adapter_powered(&self) -> bool {
-        match Command::new("bluetoothctl").arg("show").output().await {
-            Ok(out) if out.status.success() => {
+        match run_cli_output("bluetoothctl", &["show"], 2500).await {
+            Some(out) if out.status.success() => {
                 let text = String::from_utf8_lossy(&out.stdout);
                 text.lines()
                     .any(|line| line.trim().eq_ignore_ascii_case("Powered: yes"))
@@ -383,8 +401,8 @@ impl BluetoothBackend for BluezCliBackend {
     }
 
     async fn scan_peers(&self) -> Vec<BluetoothPeer> {
-        match Command::new("bluetoothctl").arg("devices").output().await {
-            Ok(out) if out.status.success() => {
+        match run_cli_output("bluetoothctl", &["devices"], 2500).await {
+            Some(out) if out.status.success() => {
                 let text = String::from_utf8_lossy(&out.stdout);
                 parse_bluetoothctl_devices(&text)
             }
@@ -405,11 +423,7 @@ impl BluetoothBackend for BluezCliBackend {
     }
 
     async fn ble_rssi(&self, mac_addr: &str) -> Option<i16> {
-        let out = Command::new("bluetoothctl")
-            .args(["info", mac_addr])
-            .output()
-            .await
-            .ok()?;
+        let out = run_cli_output("bluetoothctl", &["info", mac_addr], 2500).await?;
         if !out.status.success() {
             return None;
         }
@@ -489,8 +503,8 @@ pub fn parse_adb_devices(output: &str) -> Vec<String> {
 
 /// Probes connected ADB devices via `adb devices`.
 pub async fn probe_adb_devices() -> Vec<String> {
-    match Command::new("adb").arg("devices").output().await {
-        Ok(out) if out.status.success() => {
+    match run_cli_output("adb", &["devices"], 2500).await {
+        Some(out) if out.status.success() => {
             parse_adb_devices(&String::from_utf8_lossy(&out.stdout))
         }
         _ => Vec::new(),
@@ -511,7 +525,7 @@ pub async fn setup_adb_reverse(target_ports: &[u16]) -> AdbReverseResult {
             success: false,
             devices,
             reversed_ports: Vec::new(),
-            message: "No authorized USB-ADB device detected (`adb devices` empty)".into(),
+            message: "Yetkili USB-ADB cihazı bulunamadı".into(),
         };
     }
 
@@ -519,20 +533,16 @@ pub async fn setup_adb_reverse(target_ports: &[u16]) -> AdbReverseResult {
     let mut errors = Vec::new();
     for port in &ports_to_bind {
         let spec = format!("tcp:{port}");
-        match Command::new("adb")
-            .args(["reverse", &spec, &spec])
-            .output()
-            .await
-        {
-            Ok(out) if out.status.success() => {
+        match run_cli_output("adb", &["reverse", &spec, &spec], 3000).await {
+            Some(out) if out.status.success() => {
                 reversed.push(*port);
             }
-            Ok(out) => {
+            Some(out) => {
                 let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
                 errors.push(format!("port {port}: {stderr}"));
             }
-            Err(err) => {
-                errors.push(format!("port {port}: {err}"));
+            None => {
+                errors.push(format!("port {port}: adb zaman aşımı veya erişilemiyor"));
             }
         }
     }
@@ -540,12 +550,11 @@ pub async fn setup_adb_reverse(target_ports: &[u16]) -> AdbReverseResult {
     let success = !reversed.is_empty() && errors.is_empty();
     let message = if success {
         format!(
-            "ADB reverse active for {} device(s) on ports {:?}",
-            devices.len(),
-            reversed
+            "USB bağlantısı {} cihaz için etkinleştirildi",
+            devices.len()
         )
     } else {
-        format!("ADB reverse partial/failed: {}", errors.join("; "))
+        format!("USB yönlendirmesi kısmen başarısız: {}", errors.join("; "))
     };
 
     AdbReverseResult {
@@ -576,6 +585,8 @@ struct TransportState {
     heartbeat: HeartbeatTracker,
     peers: HashMap<String, PeerRecord>,
     active_peer_id: Option<String>,
+    next_conn_id: u64,
+    peer_conn_ids: HashMap<String, u64>,
     shutdown_tx: Option<watch::Sender<bool>>,
     tasks: Vec<JoinHandle<()>>,
 }
@@ -585,19 +596,19 @@ impl TransportState {
         let mut health = HashMap::new();
         health.insert(
             TransportKind::WifiLan,
-            TransportHealth::new(true, "UDP 47890 discovery + TCP 47891 frame channel"),
+            TransportHealth::new(true, "Yerel Wi-Fi ağı hazır"),
         );
         health.insert(
             TransportKind::UsbAdb,
-            TransportHealth::new(false, "USB-ADB reverse tcp:47891 standby"),
+            TransportHealth::new(false, "USB kablosu beklemede"),
         );
         health.insert(
             TransportKind::BluetoothRfcomm,
-            TransportHealth::new(false, "BlueZ RFCOMM SPP standby"),
+            TransportHealth::new(false, "Bluetooth RFCOMM beklemede"),
         );
         health.insert(
             TransportKind::BluetoothBle,
-            TransportHealth::new(false, "BlueZ BLE GATT standby"),
+            TransportHealth::new(false, "Bluetooth BLE beklemede"),
         );
 
         let initial = policy
@@ -615,6 +626,8 @@ impl TransportState {
             heartbeat: HeartbeatTracker::new(),
             peers: HashMap::new(),
             active_peer_id: None,
+            next_conn_id: 0,
+            peer_conn_ids: HashMap::new(),
             shutdown_tx: None,
             tasks: Vec::new(),
         }
@@ -665,6 +678,74 @@ impl TransportState {
                 entry.addresses.push(ip);
             }
         }
+    }
+
+    fn mark_peer_connected(
+        &mut self,
+        device: DeviceInfo,
+        addr: Option<String>,
+        control_port: u16,
+        transport: TransportKind,
+    ) -> u64 {
+        self.next_conn_id = self.next_conn_id.wrapping_add(1).max(1);
+        let conn_id = self.next_conn_id;
+        let peer_id = device.device_id.clone();
+        self.peer_conn_ids.insert(peer_id, conn_id);
+        self.upsert_peer(device, addr, control_port, transport, true);
+        self.active_transport = transport;
+        if let Some(h) = self.health.get_mut(&transport) {
+            h.available = true;
+            h.consecutive_failures = 0;
+            h.last_checked = Some(Utc::now());
+            h.detail = format!("{} bağlı", transport_label_tr(transport));
+        }
+        conn_id
+    }
+
+    fn mark_peer_disconnected(
+        &mut self,
+        peer_id: &str,
+        conn_id: u64,
+    ) -> Option<(TransportKind, Option<String>, f32)> {
+        if self.peer_conn_ids.get(peer_id) != Some(&conn_id) {
+            // A newer socket for this same peer already superseded this connection.
+            return None;
+        }
+        self.peer_conn_ids.remove(peer_id);
+        if let Some(peer) = self.peers.get_mut(peer_id) {
+            peer.connected = false;
+        }
+        if self.active_peer_id.as_deref() == Some(peer_id) {
+            self.active_peer_id = self
+                .peers
+                .values()
+                .find(|p| p.connected)
+                .map(|p| p.device.device_id.clone());
+        }
+        if let Some(active_id) = &self.active_peer_id {
+            if let Some(peer) = self.peers.get(active_id) {
+                self.active_transport = peer.transport;
+            }
+        }
+        Some((
+            self.active_transport,
+            self.active_peer_id.clone(),
+            self.heartbeat.metrics().rtt_ms,
+        ))
+    }
+
+    fn connected_peer_info(&self) -> Option<DeviceInfo> {
+        if let Some(ref active_id) = self.active_peer_id {
+            if let Some(peer) = self.peers.get(active_id) {
+                if peer.connected {
+                    return Some(peer.device.clone());
+                }
+            }
+        }
+        self.peers
+            .values()
+            .find(|p| p.connected)
+            .map(|p| p.device.clone())
     }
 
     /// Evaluates failover policy and switches `active_transport` if warranted.
@@ -721,6 +802,11 @@ impl MultiTransportModule {
     /// Returns a current snapshot of active transport, health, peers, and RTT/jitter metrics.
     pub async fn snapshot(&self) -> TransportSnapshot {
         self.state.read().await.snapshot()
+    }
+
+    /// Returns the currently connected peer's `DeviceInfo`, if any peer is live.
+    pub async fn connected_peer_info(&self) -> Option<DeviceInfo> {
+        self.state.read().await.connected_peer_info()
     }
 
     /// Returns the currently active transport kind and link metrics (used by M20 diagnostics).
@@ -894,8 +980,13 @@ impl RoasdModule for MultiTransportModule {
         for handle in guard.tasks.drain(..) {
             handle.abort();
         }
+        for peer in guard.peers.values_mut() {
+            peer.connected = false;
+        }
+        guard.active_peer_id = None;
+        guard.peer_conn_ids.clear();
         guard.module_state = ModuleState::Inactive;
-        info!("M01 MultiTransportModule stopped");
+        info!("MultiTransportModule stopped");
         Ok(())
     }
 
@@ -978,14 +1069,16 @@ impl RoasdModule for MultiTransportModule {
         let guard = self.state.read().await;
         let metrics = guard.heartbeat.metrics();
         let connected_count = guard.peers.values().filter(|p| p.connected).count();
-        let summary = format!(
-            "Active: {:?} | Peers: {} ({} connected) | RTT: {:.1}ms | Jitter: {:.1}ms",
-            guard.active_transport,
-            guard.peers.len(),
-            connected_count,
-            metrics.rtt_ms,
-            metrics.jitter_ms
-        );
+        let transport_name = transport_label_tr(guard.active_transport);
+        let summary = if let Some(peer) = guard.connected_peer_info() {
+            if metrics.rtt_ms > 0.0 {
+                format!("{} • {} bağlı ({:.0} ms)", transport_name, peer.name, metrics.rtt_ms)
+            } else {
+                format!("{} • {} bağlı", transport_name, peer.name)
+            }
+        } else {
+            format!("{} • Bağlantı bekleniyor", transport_name)
+        };
 
         ModuleStatus {
             id: self.id(),
@@ -1161,9 +1254,7 @@ async fn run_udp_discovery_loop(
         }
     };
 
-    let broadcast_target: SocketAddr = format!("255.255.255.255:{}", ports::DISCOVERY_UDP)
-        .parse()
-        .expect("valid static broadcast socket addr");
+    let broadcast_target = SocketAddr::from(([255, 255, 255, 255], ports::DISCOVERY_UDP));
     let mut recv_buf = vec![0u8; 4096];
     let mut announce_tick = tokio::time::interval(Duration::from_secs(10));
 
@@ -1290,7 +1381,7 @@ async fn handle_tcp_connection(
         }
     }
 
-    let mut connected_peer_id: Option<String> = None;
+    let mut connected_peer: Option<(String, u64)> = None;
 
     loop {
         tokio::select! {
@@ -1307,15 +1398,22 @@ async fn handle_tcp_connection(
                                 Ok(env) => {
                                     match &env.payload {
                                         Payload::Hello(dev) => {
-                                            connected_peer_id = Some(dev.device_id.clone());
-                                            let mut guard = state.write().await;
-                                            guard.upsert_peer(
-                                                dev.clone(),
-                                                Some(remote_addr.ip().to_string()),
-                                                ports::CONTROL_TLS_TCP,
-                                                inferred_transport,
-                                                true,
-                                            );
+                                            let (conn_id, latency_ms) = {
+                                                let mut guard = state.write().await;
+                                                let cid = guard.mark_peer_connected(
+                                                    dev.clone(),
+                                                    Some(remote_addr.ip().to_string()),
+                                                    ports::CONTROL_TLS_TCP,
+                                                    inferred_transport,
+                                                );
+                                                (cid, guard.heartbeat.metrics().rtt_ms)
+                                            };
+                                            connected_peer = Some((dev.device_id.clone(), conn_id));
+                                            let _ = ctx.event_tx.send(DaemonEvent::TransportChanged {
+                                                transport: inferred_transport,
+                                                peer_id: Some(dev.device_id.clone()),
+                                                latency_ms,
+                                            });
                                         }
                                         Payload::Ping { seq, sent_unix_ms } => {
                                             let pong = Envelope::new(
@@ -1340,6 +1438,12 @@ async fn handle_tcp_connection(
                                                 h.consecutive_failures = 0;
                                                 h.last_rtt_ms = Some(rtt);
                                                 h.last_checked = Some(Utc::now());
+                                            }
+                                            if let Some((ref pid, _)) = connected_peer {
+                                                if let Some(peer) = guard.peers.get_mut(pid) {
+                                                    peer.rtt_ms = Some(rtt);
+                                                    peer.last_seen = Utc::now();
+                                                }
                                             }
                                         }
                                         _ => {}
@@ -1377,11 +1481,27 @@ async fn handle_tcp_connection(
         }
     }
 
-    if let Some(peer_id) = connected_peer_id {
-        let mut guard = state.write().await;
-        if let Some(peer) = guard.peers.get_mut(&peer_id) {
-            peer.connected = false;
+    if let Some((peer_id, conn_id)) = connected_peer {
+        let change_evt = {
+            let mut guard = state.write().await;
+            guard.mark_peer_disconnected(&peer_id, conn_id)
+        };
+        if let Some((transport, next_peer_id, latency_ms)) = change_evt {
+            let _ = ctx.event_tx.send(DaemonEvent::TransportChanged {
+                transport,
+                peer_id: next_peer_id,
+                latency_ms,
+            });
         }
+    }
+}
+
+fn transport_label_tr(kind: TransportKind) -> &'static str {
+    match kind {
+        TransportKind::WifiLan => "Wi-Fi",
+        TransportKind::UsbAdb => "USB",
+        TransportKind::BluetoothRfcomm => "Bluetooth",
+        TransportKind::BluetoothBle => "Bluetooth BLE",
     }
 }
 
@@ -1690,5 +1810,40 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn transport_state_reflects_wifi_vs_usb_and_clears_stale_peer_on_disconnect() {
+        let mut st = TransportState::new(TransportFailoverPolicy::default());
+        let phone = sample_device("s24-fe", "Galaxy S24 FE");
+
+        // Connect over USB-ADB -> active_transport updates to UsbAdb
+        let c1 = st.mark_peer_connected(
+            phone.clone(),
+            Some("127.0.0.1".into()),
+            ports::CONTROL_TLS_TCP,
+            TransportKind::UsbAdb,
+        );
+        assert_eq!(st.active_transport, TransportKind::UsbAdb);
+        assert_eq!(st.connected_peer_info().unwrap().device_id, "s24-fe");
+
+        // Reconnect over Wi-Fi LAN before old socket closes -> active_transport updates to WifiLan
+        let c2 = st.mark_peer_connected(
+            phone.clone(),
+            Some("192.168.1.50".into()),
+            ports::CONTROL_TLS_TCP,
+            TransportKind::WifiLan,
+        );
+        assert_eq!(st.active_transport, TransportKind::WifiLan);
+
+        // Old socket (c1) disconnects -> must NOT clear the active c2 connection!
+        assert!(st.mark_peer_disconnected("s24-fe", c1).is_none());
+        assert!(st.connected_peer_info().is_some());
+
+        // Current socket (c2) disconnects -> cleanly clears connected peer!
+        let disc = st.mark_peer_disconnected("s24-fe", c2);
+        assert!(disc.is_some());
+        assert!(disc.unwrap().1.is_none());
+        assert!(st.connected_peer_info().is_none());
     }
 }

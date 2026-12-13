@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Roasd-Mobile</string>
-    <string name="notification_listener_label">Roasd-Mobile Bildirim ve OTP Köprüsü</string>
-    <string name="core_service_channel_name">Roasd-Mobile Bağlantı Servisi</string>
-    <string name="core_service_channel_desc">Fedora Linux ile çoklu taşıyıcı bağlantı, dosya aktarımı ve pano senkronizasyonu.</string>
+    <string name="app_name">Roasd</string>
+    <string name="notification_listener_label">Roasd Bildirim Köprüsü</string>
+    <string name="core_service_channel_name">Roasd Bağlantı Servisi</string>
+    <string name="core_service_channel_desc">Bilgisayarınızla kesintisiz bağlantı, dosya aktarımı ve pano paylaşımı.</string>
 </resources>

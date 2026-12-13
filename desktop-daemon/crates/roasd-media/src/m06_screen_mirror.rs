@@ -5,6 +5,7 @@
 //! configurable resolution, FPS, bitrate, and Android package launch.
 
 use std::path::Path;
+use std::process::Stdio;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -171,9 +172,11 @@ impl ScreenMirrorModule {
         }
         if let Some(handle) = rt.listener_task.take() {
             handle.abort();
+            let _ = handle.await;
         }
         if let Some(mut child) = rt.scrcpy_child.take() {
             let _ = child.kill().await;
+            let _ = child.wait().await;
         }
 
         let mut st = self.state.write().await;
@@ -264,7 +267,14 @@ impl ScreenMirrorModule {
         let scrcpy_available = command_in_path("scrcpy");
         if cfg.use_scrcpy_bridge && scrcpy_available {
             let args = Self::build_scrcpy_args(&cfg);
-            match Command::new("scrcpy").args(&args).kill_on_drop(true).spawn() {
+            match Command::new("scrcpy")
+                .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+            {
                 Ok(child) => {
                     scrcpy_pid = child.id();
                     info!(?scrcpy_pid, ?args, "M06 spawned scrcpy bridge");
@@ -419,32 +429,24 @@ impl RoasdModule for ScreenMirrorModule {
     async fn status(&self) -> ModuleStatus {
         let st = self.state.read().await;
         let mode = match &st.config.package_name {
-            Some(pkg) => format!("DeX single-app ({pkg})"),
-            None => "Full-screen mirror".to_string(),
+            Some(pkg) => format!("Uygulama yansıtma ({pkg})"),
+            None => "Tam ekran yansıtma".to_string(),
         };
         let summary = match st.lifecycle {
             ModuleState::Active => format!(
-                "{mode} active {}x{}@{}fps ({} kbps) on TCP:{}",
-                st.config.width,
-                st.config.height,
-                st.config.fps,
-                st.config.bitrate_kbps,
-                st.config.stream_port
+                "{mode} • {}x{} {} fps",
+                st.config.width, st.config.height, st.config.fps
             ),
-            ModuleState::Ready => format!(
-                "Ready (TCP:{}, scrcpy={})",
-                st.config.stream_port,
-                if st.metrics.scrcpy_available { "available" } else { "tcp-only" }
-            ),
-            ModuleState::Inactive => "Inactive".to_string(),
+            ModuleState::Ready => "Ekran yansıtma hazır".to_string(),
+            ModuleState::Inactive => "Kapalı".to_string(),
             ModuleState::Degraded => st
                 .last_error
                 .clone()
-                .unwrap_or_else(|| "Degraded".to_string()),
+                .unwrap_or_else(|| "Kısıtlı modda çalışıyor".to_string()),
             ModuleState::Error => st
                 .last_error
                 .clone()
-                .unwrap_or_else(|| "Mirror error".to_string()),
+                .unwrap_or_else(|| "Ekran yansıtma hatası".to_string()),
         };
 
         ModuleStatus {

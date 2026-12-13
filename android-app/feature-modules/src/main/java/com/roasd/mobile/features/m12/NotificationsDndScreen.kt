@@ -10,12 +10,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
-import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -32,9 +29,10 @@ import androidx.compose.ui.unit.dp
 import com.roasd.mobile.features.bridge.FeatureBridge
 import com.roasd.mobile.features.bridge.FeatureModuleIds
 import com.roasd.mobile.features.m13.OtpExtractor
-import com.roasd.mobile.features.ui.FeatureCard
-import com.roasd.mobile.features.ui.ModuleHeaderBanner
-import com.roasd.mobile.features.ui.StatusPill
+import com.roasd.mobile.features.ui.CleanActionButton
+import com.roasd.mobile.features.ui.CleanCard
+import com.roasd.mobile.features.ui.CleanStatusPill
+import com.roasd.mobile.features.ui.CleanToggleRow
 
 @Composable
 fun NotificationsDndScreen(
@@ -49,18 +47,25 @@ fun NotificationsDndScreen(
     val incoming by bridge.incomingEvents.collectAsState()
 
     var hasPolicyAccess by remember { mutableStateOf(RoasdNotificationBridge.hasDndPolicyAccess(context)) }
-    var testSmsInput by remember { mutableStateOf("Garanti BBVA doğrulama kodunuz: 482910. 60 sn geçerlidir.") }
     var replyDrafts by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
 
+    fun openSettings(action: String) {
+        runCatching {
+            context.startActivity(Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }
+    }
+
     LaunchedEffect(Unit) {
-        RoasdNotificationBridge.refreshDndState(context)
+        runCatching { RoasdNotificationBridge.refreshDndState(context) }
         hasPolicyAccess = RoasdNotificationBridge.hasDndPolicyAccess(context)
     }
 
     LaunchedEffect(incoming) {
         val env = incoming ?: return@LaunchedEffect
         if (env.moduleId == FeatureModuleIds.M12_SMART_NOTIFICATIONS) {
-            RoasdNotificationBridge.handleIncomingEnvelope(context, env.type, env.dataAsJsonObject())
+            runCatching {
+                RoasdNotificationBridge.handleIncomingEnvelope(context, env.type, env.dataAsJsonObject())
+            }
         }
     }
 
@@ -69,112 +74,59 @@ fun NotificationsDndScreen(
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
             .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        ModuleHeaderBanner(
-            moduleCode = "M12 + M13 · NOTIFICATIONS, DND & 2FA OTP",
-            title = "Bildirim Arşivi, Çift Yönlü DND & OTP",
-            description = "Görselli bildirim senkronizasyonu, Fedora↔S24 FE Rahatsız Etme modu ve operatörsüz 60sn TTL 2FA/OTP yakalayıcı.",
-            statusLabel = if (dndEnabled) "DND Açık" else "Normal",
-            isActive = dndEnabled || autoOtp,
-        )
-
-        FeatureCard(
-            title = "Çift Yönlü Rahatsız Etme (DND)",
-            subtitle = "S24 FE ile Fedora GNOME/KDE DND durumunu eşzamanlı tutar",
-            trailing = {
-                Switch(
-                    checked = dndEnabled,
-                    onCheckedChange = { target ->
-                        val ok = RoasdNotificationBridge.setDndEnabled(context, target, bridge)
-                        hasPolicyAccess = RoasdNotificationBridge.hasDndPolicyAccess(context)
-                        if (!ok) {
-                            runCatching {
-                                context.startActivity(
-                                    Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)
-                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                                )
-                            }
-                        }
-                    },
-                )
-            },
+        CleanCard(
+            title = "Ayarlar",
+            subtitle = "Telefon ve bilgisayar arasında bildirim akışı",
         ) {
+            CleanToggleRow(
+                title = "Sessiz Mod",
+                subtitle = "Telefon ve bilgisayarda birlikte açılır",
+                checked = dndEnabled,
+                onCheckedChange = { target ->
+                    val ok = runCatching {
+                        RoasdNotificationBridge.setDndEnabled(context, target, bridge)
+                    }.getOrDefault(false)
+                    hasPolicyAccess = RoasdNotificationBridge.hasDndPolicyAccess(context)
+                    if (!ok) openSettings(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)
+                },
+            )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+            CleanToggleRow(
+                title = "Doğrulama Kodlarını Gönder",
+                subtitle = "SMS kodları bilgisayara kısa süreliğine kopyalanır",
+                checked = autoOtp,
+                onCheckedChange = { RoasdNotificationBridge.setAutoOtpCapture(it) },
+            )
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                OutlinedButton(
+                CleanActionButton(
+                    label = "Bildirim İzni",
+                    isSecondary = true,
                     modifier = Modifier.weight(1f),
-                    onClick = {
-                        runCatching {
-                            context.startActivity(
-                                Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
-                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                            )
-                        }
-                    },
-                ) {
-                    Text("Bildirim Erişimi")
-                }
+                    onClick = { openSettings(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS) },
+                )
                 if (!hasPolicyAccess) {
-                    FilledTonalButton(
+                    CleanActionButton(
+                        label = "Sessiz Mod İzni",
+                        isSecondary = true,
                         modifier = Modifier.weight(1f),
-                        onClick = {
-                            runCatching {
-                                context.startActivity(
-                                    Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)
-                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                                )
-                            }
-                        },
-                    ) {
-                        Text("DND İzni Ver")
-                    }
+                        onClick = { openSettings(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS) },
+                    )
                 }
             }
         }
 
-        // M13: Operator-free 2FA/OTP Capture Card
-        FeatureCard(
-            title = "M13 · Operatörsüz 2FA/OTP Yakalayıcı",
-            subtitle = "TR/EN doğrulama kodlarını yerel olarak algılar ve 60 sn TTL ile Fedora panosuna gönderir",
-            trailing = {
-                Switch(
-                    checked = autoOtp,
-                    onCheckedChange = { RoasdNotificationBridge.setAutoOtpCapture(it) },
-                )
-            },
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
+        if (recentOtps.isNotEmpty()) {
+            CleanCard(
+                title = "Son Doğrulama Kodları",
+                subtitle = "Bilgisayara gönderildi",
             ) {
-                OutlinedTextField(
-                    value = testSmsInput,
-                    onValueChange = { testSmsInput = it },
-                    modifier = Modifier.weight(1f),
-                    singleLine = true,
-                    label = { Text("OTP test metni") },
-                )
-                Button(
-                    onClick = {
-                        OtpExtractor.extractAndDispatch(
-                            bridge = bridge,
-                            title = "SMS Test",
-                            body = testSmsInput,
-                            sourcePackage = "com.samsung.android.messaging",
-                            appName = "Mesajlar",
-                        )
-                    },
-                ) {
-                    Text("Tara")
-                }
-            }
-
-            if (recentOtps.isNotEmpty()) {
-                recentOtps.take(4).forEach { otp ->
+                recentOtps.take(3).forEach { otp ->
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -184,83 +136,81 @@ fun NotificationsDndScreen(
                             Text(
                                 text = otp.code,
                                 style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold,
+                                fontWeight = FontWeight.SemiBold,
                                 color = MaterialTheme.colorScheme.primary,
                             )
                             Text(
-                                text = "${otp.issuer} · ${otp.ttlSeconds}sn TTL",
+                                text = otp.issuer,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
-                        StatusPill(label = "Gönderildi", active = true)
+                        CleanStatusPill(label = "Gönderildi", active = true)
                     }
                 }
             }
         }
 
-        // Recent notification archive with inline reply
-        FeatureCard(
-            title = "Son Bildirimler (${notifications.size})",
-            subtitle = "Doğrudan yanıt destekli bildirimler anında yanıtlanabilir",
+        CleanCard(
+            title = "Son Bildirimler",
+            subtitle = if (notifications.isEmpty()) {
+                "Bildirim erişimi verildiğinde burada görünür"
+            } else {
+                "${notifications.size} bildirim"
+            },
         ) {
             if (notifications.isEmpty()) {
                 Text(
-                    text = "Henüz yakalanan bildirim yok. Bildirim Erişimi izni aktif olduğunda yeni bildirimler Fedora'ya aktarılır.",
+                    text = "Henüz bildirim yok.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             } else {
-                notifications.take(15).forEach { notif ->
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text(
-                                text = "${notif.appName} — ${notif.title}",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            if (notif.dismissed) {
-                                StatusPill(label = "Kapatıldı", active = false)
-                            }
-                        }
+                notifications.take(8).forEachIndexed { idx, notif ->
+                    if (idx > 0) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "${notif.appName} · ${notif.title}",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                        )
                         Text(
                             text = notif.body,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 3,
                         )
                         if (notif.canReply && !notif.dismissed) {
                             val draft = replyDrafts[notif.notifId].orEmpty()
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 OutlinedTextField(
                                     value = draft,
                                     onValueChange = { replyDrafts = replyDrafts + (notif.notifId to it) },
                                     modifier = Modifier.weight(1f),
                                     singleLine = true,
-                                    label = { Text("Hızlı yanıt") },
+                                    label = { Text("Yanıt yaz") },
                                 )
-                                FilledTonalButton(
+                                CleanActionButton(
+                                    label = "Gönder",
                                     enabled = draft.isNotBlank(),
                                     onClick = {
-                                        RoasdNotificationBridge.sendInlineReply(
-                                            context = context,
-                                            notifId = notif.notifId,
-                                            replyText = draft,
-                                            bridge = bridge,
-                                        )
+                                        runCatching {
+                                            RoasdNotificationBridge.sendInlineReply(
+                                                context = context,
+                                                notifId = notif.notifId,
+                                                replyText = draft,
+                                                bridge = bridge,
+                                            )
+                                        }
                                         replyDrafts = replyDrafts - notif.notifId
                                     },
-                                ) {
-                                    Text("Gönder")
-                                }
+                                )
                             }
                         }
                     }

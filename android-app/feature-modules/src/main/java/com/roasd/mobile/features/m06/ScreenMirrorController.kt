@@ -1,5 +1,6 @@
 package com.roasd.mobile.features.m06
 
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.hardware.display.DisplayManager
@@ -11,6 +12,8 @@ import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.util.DisplayMetrics
 import android.view.Surface
 import com.roasd.mobile.features.bridge.FeatureBridge
@@ -54,110 +57,215 @@ data class ScreenMirrorState(
     val config: ScreenMirrorConfig = ScreenMirrorConfig(),
     val encodedFrames: Long = 0L,
     val bytesSent: Long = 0L,
-    val statusMessage: String = "Hazır (TCP ${RoasdPorts.SCREEN_STREAM_TCP})",
+    val statusMessage: String = "Hazır",
     val lastError: String? = null,
 )
 
 /**
- * M06: Low-latency Samsung Galaxy S24 FE Screen & Single-App Mirroring controller.
+ * Low-latency Screen & Single-App Mirroring controller.
  *
- * Captures screen via [MediaProjection] + [VirtualDisplay], encodes hardware H.264/H.265
- * via [MediaCodec], and streams length-prefixed NAL frames to Fedora on TCP port 47894.
+ * Starts [ScreenMirrorForegroundService] (`FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION`)
+ * BEFORE obtaining [MediaProjection] so Android 14–17 (API 34–37) never throws a
+ * `SecurityException`, encodes hardware H.264/H.265 via [MediaCodec], and streams
+ * length-prefixed NAL frames over TCP.
  */
 class ScreenMirrorController(
     private val context: Context,
     private val bridge: FeatureBridge,
 ) {
+    private val appContext: Context = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val streaming = AtomicBoolean(false)
 
     private val _state = MutableStateFlow(ScreenMirrorState())
     val state: StateFlow<ScreenMirrorState> = _state.asStateFlow()
 
+    @Volatile
     private var mediaProjection: MediaProjection? = null
+
+    @Volatile
     private var virtualDisplay: VirtualDisplay? = null
+
+    @Volatile
     private var mediaCodec: MediaCodec? = null
+
+    @Volatile
     private var inputSurface: Surface? = null
+
+    @Volatile
     private var streamJob: Job? = null
+
+    @Volatile
     private var socket: Socket? = null
 
     fun createCaptureIntent(): Intent {
-        val manager = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        val manager = appContext.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
+            ?: throw IllegalStateException("Ekran yansıtma servisi kullanılamıyor")
         return manager.createScreenCaptureIntent()
     }
 
+    fun createCaptureIntentOrNull(): Intent? = runCatching { createCaptureIntent() }.getOrNull()
+
     fun updateConfig(transform: (ScreenMirrorConfig) -> ScreenMirrorConfig) {
-        val updated = transform(_state.value.config)
-        _state.value = _state.value.copy(config = updated)
-        if (streaming.get()) {
-            sendControlPayload(action = "resize", config = updated)
+        runCatching {
+            val updated = transform(_state.value.config)
+            _state.value = _state.value.copy(config = updated)
+            if (streaming.get()) {
+                sendControlPayload(action = "resize", config = updated)
+            }
         }
     }
 
     /**
      * Starts hardware-encoded mirroring using the [MediaProjection] permission result.
+     *
+     * Safely promotes [ScreenMirrorForegroundService] with
+     * `ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION` BEFORE calling
+     * `MediaProjectionManager.getMediaProjection`.
      */
     fun startMirroring(
         resultCode: Int,
         resultData: Intent,
         config: ScreenMirrorConfig = _state.value.config,
     ) {
-        if (streaming.getAndSet(true)) return
-
-        val manager = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        val projection = manager.getMediaProjection(resultCode, resultData)
-        if (projection == null) {
-            streaming.set(false)
-            _state.value = _state.value.copy(lastError = "MediaProjection izni alınamadı")
+        if (resultCode != Activity.RESULT_OK) {
+            _state.value = _state.value.copy(
+                isStreaming = false,
+                lastError = "Ekran yansıtma izni verilmedi.",
+                statusMessage = "İzin bekleniyor",
+            )
             return
         }
-
-        mediaProjection = projection
-        projection.registerCallback(object : MediaProjection.Callback() {
-            override fun onStop() {
-                stopMirroring()
-            }
-        }, null)
-
-        // Notify Fedora daemon to open TCP listener on port 47894 before connecting
-        sendControlPayload(
-            action = if (config.packageName != null) "launch_app" else "start",
-            config = config,
-        )
-
-        config.packageName?.let { pkg -> launchSingleApp(pkg) }
+        if (streaming.getAndSet(true)) return
 
         _state.value = _state.value.copy(
-            isStreaming = true,
+            isStreaming = false,
             activePackage = config.packageName,
             config = config,
             encodedFrames = 0L,
             bytesSent = 0L,
             lastError = null,
-            statusMessage = "TCP ${bridge.peerHostAddress.value}:${config.streamPort} akışı başlatılıyor…",
+            statusMessage = "Ekran yansıtma servisi başlatılıyor…",
         )
 
+        ScreenMirrorForegroundService.setOnStopRequestedListener {
+            stopMirroring()
+        }
+
         streamJob = scope.launch {
-            runEncodeAndStreamLoop(projection, config)
+            try {
+                // Step 1: Must promote foreground service with FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                // BEFORE invoking MediaProjectionManager.getMediaProjection on Android 14–17.
+                val fgReady = ScreenMirrorForegroundService.startAndAwaitForeground(appContext)
+                if (!fgReady || !streaming.get()) {
+                    val fgErr = ScreenMirrorForegroundService.lastErrorMessage()
+                    val reason = if (!fgReady) {
+                        if (!fgErr.isNullOrBlank()) {
+                            "Ekran yansıtma servisi başlatılamadı: $fgErr"
+                        } else {
+                            "Ekran yansıtma servisi başlatılamadı. Bildirim iznini kontrol edip tekrar deneyin."
+                        }
+                    } else {
+                        null
+                    }
+                    stopMirroringInternal(
+                        notifyDaemon = false,
+                        finalStatus = if (reason != null) "Başlatılamadı" else "Durduruldu",
+                        errorMessage = reason,
+                    )
+                    return@launch
+                }
+
+                // Step 2: Obtain MediaProjection safely now that the FGS is active.
+                val manager = appContext.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
+                if (manager == null) {
+                    stopMirroringInternal(
+                        notifyDaemon = false,
+                        finalStatus = "Başlatılamadı",
+                        errorMessage = "Bu cihazda ekran yansıtma servisi bulunamadı.",
+                    )
+                    return@launch
+                }
+
+                val projection = try {
+                    manager.getMediaProjection(resultCode, resultData)
+                } catch (t: Throwable) {
+                    stopMirroringInternal(
+                        notifyDaemon = false,
+                        finalStatus = "Başlatılamadı",
+                        errorMessage = "Ekran yansıtma oturumu açılamadı: ${t.localizedMessage ?: t.javaClass.simpleName}",
+                    )
+                    return@launch
+                }
+
+                if (projection == null || !streaming.get()) {
+                    runCatching { projection?.stop() }
+                    stopMirroringInternal(
+                        notifyDaemon = false,
+                        finalStatus = if (projection == null) "Başlatılamadı" else "Durduruldu",
+                        errorMessage = if (projection == null) "Ekran yansıtma izni alınamadı." else null,
+                    )
+                    return@launch
+                }
+
+                mediaProjection = projection
+                val mainHandler = Handler(Looper.getMainLooper())
+                projection.registerCallback(
+                    object : MediaProjection.Callback() {
+                        override fun onStop() {
+                            stopMirroring()
+                        }
+                    },
+                    mainHandler,
+                )
+
+                // Step 3: Notify desktop daemon to open TCP listener before connecting.
+                sendControlPayload(
+                    action = if (config.packageName != null) "launch_app" else "start",
+                    config = config,
+                )
+
+                config.packageName?.let { pkg -> launchSingleApp(pkg) }
+
+                _state.value = _state.value.copy(
+                    isStreaming = true,
+                    activePackage = config.packageName,
+                    config = config,
+                    encodedFrames = 0L,
+                    bytesSent = 0L,
+                    lastError = null,
+                    statusMessage = "Bilgisayara bağlanılıyor…",
+                )
+
+                runEncodeAndStreamLoop(projection, config)
+            } catch (t: Throwable) {
+                stopMirroringInternal(
+                    notifyDaemon = true,
+                    finalStatus = "Bağlantı kesildi",
+                    errorMessage = t.localizedMessage ?: "Ekran yansıtma sırasında beklenmeyen bir hata oluştu.",
+                )
+            }
         }
     }
 
     /**
-     * Launches a target app on the S24 FE in DeX-like single-app focus mode and notifies Fedora.
+     * Launches a target app in single-app focus mode and notifies the desktop daemon.
      */
     fun launchSingleApp(packageName: String) {
-        val launchIntent = context.packageManager.getLaunchIntentForPackage(packageName)
-        if (launchIntent != null) {
-            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-            runCatching { context.startActivity(launchIntent) }
+        runCatching {
+            val launchIntent = appContext.packageManager.getLaunchIntentForPackage(packageName)
+            if (launchIntent != null) {
+                launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                appContext.startActivity(launchIntent)
+            }
+            val nextCfg = _state.value.config.copy(packageName = packageName)
+            _state.value = _state.value.copy(config = nextCfg, activePackage = packageName)
+            sendControlPayload(action = "launch_app", config = nextCfg)
         }
-        val nextCfg = _state.value.config.copy(packageName = packageName)
-        _state.value = _state.value.copy(config = nextCfg, activePackage = packageName)
-        sendControlPayload(action = "launch_app", config = nextCfg)
     }
 
     /**
-     * Requests a keyframe immediately (useful when Fedora viewer attaches or resizes).
+     * Requests a keyframe immediately (useful when desktop viewer attaches or resizes).
      */
     fun requestSyncFrame() {
         runCatching {
@@ -169,29 +277,46 @@ class ScreenMirrorController(
     }
 
     fun handleIncomingControl(data: JSONObject) {
-        when (data.optString("action")) {
-            "stop" -> stopMirroring()
-            "launch_app" -> {
-                val pkg = data.optString("package_name")
-                if (pkg.isNotBlank()) launchSingleApp(pkg)
-            }
-            "resize" -> {
-                val w = data.optInt("width", _state.value.config.width).coerceIn(480, 2340)
-                val h = data.optInt("height", _state.value.config.height).coerceIn(480, 2340)
-                val fps = data.optInt("fps", _state.value.config.fps).coerceIn(15, 120)
-                val bitrate = data.optInt("bitrate_kbps", _state.value.config.bitrateKbps).coerceIn(1000, 24000)
-                _state.value = _state.value.copy(
-                    config = _state.value.config.copy(width = w, height = h, fps = fps, bitrateKbps = bitrate),
-                )
-                requestSyncFrame()
+        runCatching {
+            when (data.optString("action")) {
+                "stop" -> stopMirroring()
+                "launch_app" -> {
+                    val pkg = data.optString("package_name")
+                    if (pkg.isNotBlank()) launchSingleApp(pkg)
+                }
+                "resize" -> {
+                    val w = data.optInt("width", _state.value.config.width).coerceIn(480, 2340)
+                    val h = data.optInt("height", _state.value.config.height).coerceIn(480, 2340)
+                    val fps = data.optInt("fps", _state.value.config.fps).coerceIn(15, 120)
+                    val bitrate = data.optInt("bitrate_kbps", _state.value.config.bitrateKbps).coerceIn(1000, 24000)
+                    _state.value = _state.value.copy(
+                        config = _state.value.config.copy(width = w, height = h, fps = fps, bitrateKbps = bitrate),
+                    )
+                    requestSyncFrame()
+                }
             }
         }
     }
 
     fun stopMirroring() {
+        stopMirroringInternal(
+            notifyDaemon = true,
+            finalStatus = "Durduruldu",
+            errorMessage = null,
+        )
+    }
+
+    private fun stopMirroringInternal(
+        notifyDaemon: Boolean,
+        finalStatus: String,
+        errorMessage: String?,
+    ) {
         val wasStreaming = streaming.getAndSet(false)
-        streamJob?.cancel()
+        ScreenMirrorForegroundService.setOnStopRequestedListener(null)
+
+        val currentJob = streamJob
         streamJob = null
+        runCatching { currentJob?.cancel() }
 
         runCatching { virtualDisplay?.release() }
         virtualDisplay = null
@@ -209,48 +334,62 @@ class ScreenMirrorController(
         runCatching { socket?.close() }
         socket = null
 
-        if (wasStreaming) {
+        ScreenMirrorForegroundService.stop(appContext)
+
+        if (wasStreaming && notifyDaemon) {
             sendControlPayload(action = "stop", config = _state.value.config)
         }
+
         _state.value = _state.value.copy(
             isStreaming = false,
             activePackage = null,
-            statusMessage = "Durduruldu",
+            statusMessage = finalStatus,
+            lastError = errorMessage ?: _state.value.lastError.takeIf { finalStatus != "Durduruldu" },
         )
     }
 
     private fun runEncodeAndStreamLoop(projection: MediaProjection, config: ScreenMirrorConfig) {
+        var failureMessage: String? = null
+        var finalStatus = "Durduruldu"
         try {
-            val format = MediaFormat.createVideoFormat(config.codec.mimeType, config.width, config.height).apply {
+            val safeWidth = (config.width.coerceIn(320, 2340) / 2) * 2
+            val safeHeight = (config.height.coerceIn(320, 2340) / 2) * 2
+            val safeFps = config.fps.coerceIn(15, 120)
+            val safeBitrate = config.bitrateKbps.coerceIn(1000, 24000)
+
+            val format = MediaFormat.createVideoFormat(config.codec.mimeType, safeWidth, safeHeight).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, config.bitrateKbps * 1000)
-                setInteger(MediaFormat.KEY_FRAME_RATE, config.fps)
+                setInteger(MediaFormat.KEY_BIT_RATE, safeBitrate * 1000)
+                setInteger(MediaFormat.KEY_FRAME_RATE, safeFps)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                 }
-                setInteger(MediaFormat.KEY_PRIORITY, 0) // real-time
+                setInteger(MediaFormat.KEY_PRIORITY, 0)
             }
 
             val codec = MediaCodec.createEncoderByType(config.codec.mimeType)
+            mediaCodec = codec
             codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             val surface = codec.createInputSurface()
+            inputSurface = surface
             codec.start()
 
-            mediaCodec = codec
-            inputSurface = surface
-
-            val densityDpi = context.resources.displayMetrics.densityDpi.coerceAtLeast(DisplayMetrics.DENSITY_MEDIUM)
-            virtualDisplay = projection.createVirtualDisplay(
+            val densityDpi = appContext.resources.displayMetrics.densityDpi.coerceAtLeast(DisplayMetrics.DENSITY_MEDIUM)
+            val display = projection.createVirtualDisplay(
                 "RoasdMirrorDisplay",
-                config.width,
-                config.height,
+                safeWidth,
+                safeHeight,
                 densityDpi,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                 surface,
                 null,
-                null,
+                Handler(Looper.getMainLooper()),
             )
+            if (display == null) {
+                throw IllegalStateException("Sanal ekran oluşturulamadı.")
+            }
+            virtualDisplay = display
 
             val host = bridge.peerHostAddress.value.ifBlank { "127.0.0.1" }
             val tcpSocket = Socket().apply {
@@ -262,13 +401,13 @@ class ScreenMirrorController(
 
             // Stream header: 4B magic "RSM1", 2B width, 2B height, 1B codec (0=H264, 1=H265)
             out.writeBytes("RSM1")
-            out.writeShort(config.width)
-            out.writeShort(config.height)
+            out.writeShort(safeWidth)
+            out.writeShort(safeHeight)
             out.writeByte(if (config.codec == VideoCodecKind.H265) 1 else 0)
             out.flush()
 
             _state.value = _state.value.copy(
-                statusMessage = "Canlı Akış: ${config.width}x${config.height}@${config.fps}fps (${config.codec.label})",
+                statusMessage = "Canlı akış: ${safeWidth}×${safeHeight} · ${safeFps} FPS",
             )
 
             val bufferInfo = MediaCodec.BufferInfo()
@@ -304,27 +443,31 @@ class ScreenMirrorController(
                     codec.releaseOutputBuffer(outIndex, false)
                 }
             }
-        } catch (ex: Exception) {
+        } catch (t: Throwable) {
             if (streaming.get()) {
-                _state.value = _state.value.copy(
-                    lastError = ex.message ?: "Ekran akışı hatası",
-                    statusMessage = "Bağlantı kesildi (TCP ${config.streamPort})",
-                )
+                failureMessage = t.localizedMessage ?: "Ekran akışı sırasında bağlantı kesildi."
+                finalStatus = "Bağlantı kesildi"
             }
         } finally {
-            stopMirroring()
+            stopMirroringInternal(
+                notifyDaemon = true,
+                finalStatus = finalStatus,
+                errorMessage = failureMessage,
+            )
         }
     }
 
     private fun sendControlPayload(action: String, config: ScreenMirrorConfig) {
-        bridge.sendJson(FeatureModuleIds.M06_SCREEN_MIRROR, "screen_mirror_control") {
-            put("action", action)
-            put("package_name", config.packageName ?: JSONObject.NULL)
-            put("width", config.width)
-            put("height", config.height)
-            put("fps", config.fps)
-            put("bitrate_kbps", config.bitrateKbps)
-            put("stream_port", config.streamPort)
+        runCatching {
+            bridge.sendJson(FeatureModuleIds.M06_SCREEN_MIRROR, "screen_mirror_control") {
+                put("action", action)
+                put("package_name", config.packageName ?: JSONObject.NULL)
+                put("width", config.width)
+                put("height", config.height)
+                put("fps", config.fps)
+                put("bitrate_kbps", config.bitrateKbps)
+                put("stream_port", config.streamPort)
+            }
         }
     }
 }

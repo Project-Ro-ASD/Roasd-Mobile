@@ -47,7 +47,7 @@ data class TransferItemState(
 }
 
 /**
- * Module M02: Resumable Chunked File Transfer with SHA-256 verification and byte-offset resume.
+ * Resumable Chunked File Transfer with SHA-256 verification and byte-offset resume.
  */
 class M02ResumableTransfer(
     private val context: Context,
@@ -95,7 +95,7 @@ class M02ResumableTransfer(
     )
 
     private val inboundDir: File by lazy {
-        File(context.filesDir, "roasd_transfers").apply { mkdirs() }
+        File(context.filesDir, "roasd_transfers").apply { runCatching { mkdirs() } }
     }
 
     private val outboundContexts = ConcurrentHashMap<String, OutboundJobContext>()
@@ -107,49 +107,69 @@ class M02ResumableTransfer(
     fun sendUri(uri: Uri, relativeFolder: String = ""): String {
         val transferId = UUID.randomUUID().toString()
         scope.launch(Dispatchers.IO) {
-            val displayName = resolveDisplayName(uri) ?: "file_${transferId.take(6)}"
-            val relPath = if (relativeFolder.isBlank()) displayName else "$relativeFolder/$displayName"
+            runCatching {
+                val displayName = resolveDisplayName(uri) ?: "dosya_${transferId.take(6)}"
+                val relPath = if (relativeFolder.isBlank()) displayName else "$relativeFolder/$displayName"
 
-            val (sha256, totalBytes) = context.contentResolver.openInputStream(uri)?.use {
-                computeStreamSha256(it)
-            } ?: run {
+                val computed = runCatching {
+                    context.contentResolver.openInputStream(uri)?.use {
+                        computeStreamSha256(it)
+                    }
+                }.getOrNull()
+
+                if (computed == null) {
+                    upsertState(
+                        TransferItemState(
+                            transferId = transferId,
+                            relativePath = relPath,
+                            direction = TransferDirection.OUTBOUND,
+                            totalBytes = 0,
+                            transferredBytes = 0,
+                            sha256Hex = "",
+                            status = TransferStatus.FAILED,
+                            error = "Dosya açılamadı"
+                        )
+                    )
+                    return@launch
+                }
+
+                val (sha256, totalBytes) = computed
+                val jobCtx = OutboundJobContext(
+                    transferId = transferId,
+                    file = null,
+                    uri = uri,
+                    relativePath = relPath,
+                    totalBytes = totalBytes,
+                    chunkSize = DEFAULT_CHUNK_SIZE,
+                    sha256Hex = sha256
+                )
+                outboundContexts[transferId] = jobCtx
                 upsertState(
                     TransferItemState(
                         transferId = transferId,
                         relativePath = relPath,
                         direction = TransferDirection.OUTBOUND,
+                        totalBytes = totalBytes,
+                        transferredBytes = 0,
+                        sha256Hex = sha256,
+                        status = TransferStatus.OFFERED
+                    )
+                )
+                sendOffer(jobCtx)
+            }.onFailure {
+                upsertState(
+                    TransferItemState(
+                        transferId = transferId,
+                        relativePath = "Dosya",
+                        direction = TransferDirection.OUTBOUND,
                         totalBytes = 0,
                         transferredBytes = 0,
                         sha256Hex = "",
                         status = TransferStatus.FAILED,
-                        error = "Dosya açılamadı"
+                        error = "Aktarım başlatılamadı"
                     )
                 )
-                return@launch
             }
-
-            val jobCtx = OutboundJobContext(
-                transferId = transferId,
-                file = null,
-                uri = uri,
-                relativePath = relPath,
-                totalBytes = totalBytes,
-                chunkSize = DEFAULT_CHUNK_SIZE,
-                sha256Hex = sha256
-            )
-            outboundContexts[transferId] = jobCtx
-            upsertState(
-                TransferItemState(
-                    transferId = transferId,
-                    relativePath = relPath,
-                    direction = TransferDirection.OUTBOUND,
-                    totalBytes = totalBytes,
-                    transferredBytes = 0,
-                    sha256Hex = sha256,
-                    status = TransferStatus.OFFERED
-                )
-            )
-            sendOffer(jobCtx)
         }
         return transferId
     }
@@ -157,83 +177,99 @@ class M02ResumableTransfer(
     fun sendFile(file: File, relativePath: String = file.name): String {
         val transferId = UUID.randomUUID().toString()
         scope.launch(Dispatchers.IO) {
-            if (!file.exists() || !file.isFile) return@launch
-            val (sha256, totalBytes) = computeFileSha256(file)
-            val jobCtx = OutboundJobContext(
-                transferId = transferId,
-                file = file,
-                uri = null,
-                relativePath = relativePath,
-                totalBytes = totalBytes,
-                chunkSize = DEFAULT_CHUNK_SIZE,
-                sha256Hex = sha256
-            )
-            outboundContexts[transferId] = jobCtx
-            upsertState(
-                TransferItemState(
+            runCatching {
+                if (!file.exists() || !file.isFile) return@launch
+                val (sha256, totalBytes) = computeFileSha256(file)
+                val jobCtx = OutboundJobContext(
                     transferId = transferId,
+                    file = file,
+                    uri = null,
                     relativePath = relativePath,
-                    direction = TransferDirection.OUTBOUND,
                     totalBytes = totalBytes,
-                    transferredBytes = 0,
-                    sha256Hex = sha256,
-                    status = TransferStatus.OFFERED
+                    chunkSize = DEFAULT_CHUNK_SIZE,
+                    sha256Hex = sha256
                 )
-            )
-            sendOffer(jobCtx)
+                outboundContexts[transferId] = jobCtx
+                upsertState(
+                    TransferItemState(
+                        transferId = transferId,
+                        relativePath = relativePath,
+                        direction = TransferDirection.OUTBOUND,
+                        totalBytes = totalBytes,
+                        transferredBytes = 0,
+                        sha256Hex = sha256,
+                        status = TransferStatus.OFFERED
+                    )
+                )
+                sendOffer(jobCtx)
+            }
         }
         return transferId
     }
 
     fun cancelTransfer(transferId: String) {
-        outboundContexts[transferId]?.cancelled = true
-        updateState(transferId) { it.copy(status = TransferStatus.CANCELLED) }
+        runCatching {
+            outboundContexts[transferId]?.cancelled = true
+            updateState(transferId) { it.copy(status = TransferStatus.CANCELLED) }
+        }
     }
 
     suspend fun handleEnvelope(envelope: Envelope) {
-        when (envelope.payload.type) {
-            PayloadTypes.TRANSFER_OFFER -> {
-                val offer = runCatching { envelope.payload.decodeData<TransferOfferData>() }.getOrNull() ?: return
-                handleInboundOffer(offer, envelope.sourceDevice)
-            }
-            PayloadTypes.TRANSFER_RESUME_ACK -> {
-                val ack = runCatching { envelope.payload.decodeData<TransferResumeAckData>() }.getOrNull() ?: return
-                handleResumeAck(ack)
-            }
-            PayloadTypes.TRANSFER_CHUNK_META -> {
-                val chunk = runCatching { envelope.payload.decodeData<TransferChunkMetaData>() }.getOrNull() ?: return
-                handleInboundChunk(chunk, envelope.sourceDevice)
-            }
-            PayloadTypes.TRANSFER_COMPLETE -> {
-                val complete = runCatching { envelope.payload.decodeData<TransferCompleteData>() }.getOrNull() ?: return
-                updateState(complete.transferId) {
-                    it.copy(
-                        status = if (complete.verifiedSha256) TransferStatus.COMPLETED else TransferStatus.FAILED,
-                        verifiedSha256 = complete.verifiedSha256,
-                        error = if (complete.verifiedSha256) null else "SHA-256 doğrulama hatası"
-                    )
+        runCatching {
+            when (envelope.payload.type) {
+                PayloadTypes.TRANSFER_OFFER -> {
+                    val offer = runCatching { envelope.payload.decodeData<TransferOfferData>() }.getOrNull() ?: return
+                    handleInboundOffer(offer, envelope.sourceDevice)
                 }
-                outboundContexts.remove(complete.transferId)
+                PayloadTypes.TRANSFER_RESUME_ACK -> {
+                    val ack = runCatching { envelope.payload.decodeData<TransferResumeAckData>() }.getOrNull() ?: return
+                    handleResumeAck(ack)
+                }
+                PayloadTypes.TRANSFER_CHUNK_META -> {
+                    val chunk = runCatching { envelope.payload.decodeData<TransferChunkMetaData>() }.getOrNull() ?: return
+                    handleInboundChunk(chunk, envelope.sourceDevice)
+                }
+                PayloadTypes.TRANSFER_COMPLETE -> {
+                    val complete = runCatching { envelope.payload.decodeData<TransferCompleteData>() }.getOrNull() ?: return
+                    updateState(complete.transferId) {
+                        it.copy(
+                            status = if (complete.verifiedSha256) TransferStatus.COMPLETED else TransferStatus.FAILED,
+                            verifiedSha256 = complete.verifiedSha256,
+                            error = if (complete.verifiedSha256) null else "Dosya doğrulaması başarısız"
+                        )
+                    }
+                    outboundContexts.remove(complete.transferId)
+                    Unit
+                }
+                else -> Unit
             }
+            Unit
         }
     }
 
     private suspend fun sendOffer(ctx: OutboundJobContext) {
-        val env = Envelope.create(
-            module = ModuleId.M02ResumableTransfer,
-            sourceDevice = localDeviceId(),
-            payload = Payload.of(
-                PayloadTypes.TRANSFER_OFFER,
-                TransferOfferData(
-                    transferId = ctx.transferId,
-                    relativePath = ctx.relativePath,
-                    totalBytes = ctx.totalBytes,
-                    chunkSize = ctx.chunkSize,
-                    sha256Hex = ctx.sha256Hex
+        runCatching {
+            val env = Envelope.create(
+                module = ModuleId.M02ResumableTransfer,
+                sourceDevice = localDeviceId(),
+                payload = Payload.of(
+                    PayloadTypes.TRANSFER_OFFER,
+                    TransferOfferData(
+                        transferId = ctx.transferId,
+                        relativePath = ctx.relativePath,
+                        totalBytes = ctx.totalBytes,
+                        chunkSize = ctx.chunkSize,
+                        sha256Hex = ctx.sha256Hex
+                    )
                 )
             )
-        )
-        sendEnvelope(env)
+            val sent = sendEnvelope(env)
+            if (!sent) {
+                updateState(ctx.transferId) {
+                    it.copy(status = TransferStatus.FAILED, error = "Bilgisayar bağlı değil")
+                }
+            }
+        }
     }
 
     private fun handleResumeAck(ack: TransferResumeAckData) {
@@ -250,172 +286,190 @@ class M02ResumableTransfer(
     }
 
     private suspend fun streamFromOffset(ctx: OutboundJobContext, startOffset: Long) {
-        updateState(ctx.transferId) {
-            it.copy(status = TransferStatus.TRANSFERRING, transferredBytes = startOffset)
-        }
-
-        val input: InputStream = when {
-            ctx.file != null -> ctx.file.inputStream()
-            ctx.uri != null -> context.contentResolver.openInputStream(ctx.uri)
-            else -> null
-        } ?: run {
-            updateState(ctx.transferId) { it.copy(status = TransferStatus.FAILED, error = "Kaynak akış açılamadı") }
-            return
-        }
-
-        input.use { stream ->
-            var skipped = 0L
-            while (skipped < startOffset) {
-                val n = stream.skip(startOffset - skipped)
-                if (n <= 0) break
-                skipped += n
+        runCatching {
+            updateState(ctx.transferId) {
+                it.copy(status = TransferStatus.TRANSFERRING, transferredBytes = startOffset)
             }
 
-            var offset = startOffset
-            val buffer = ByteArray(ctx.chunkSize)
-            while (!ctx.cancelled && offset < ctx.totalBytes) {
-                val read = stream.read(buffer)
-                if (read <= 0) break
-                val slice = if (read == buffer.size) buffer else buffer.copyOf(read)
-                val b64 = Base64.getEncoder().encodeToString(slice)
+            val input: InputStream = runCatching {
+                when {
+                    ctx.file != null -> ctx.file.inputStream()
+                    ctx.uri != null -> context.contentResolver.openInputStream(ctx.uri)
+                    else -> null
+                }
+            }.getOrNull() ?: run {
+                updateState(ctx.transferId) { it.copy(status = TransferStatus.FAILED, error = "Dosya okunamadı") }
+                return
+            }
 
-                val sent = sendEnvelope(
-                    Envelope.create(
-                        module = ModuleId.M02ResumableTransfer,
-                        sourceDevice = localDeviceId(),
-                        payload = Payload.of(
-                            PayloadTypes.TRANSFER_CHUNK_META,
-                            TransferChunkMetaData(
-                                transferId = ctx.transferId,
-                                offset = offset,
-                                length = read,
-                                dataB64 = b64
+            input.use { stream ->
+                var skipped = 0L
+                while (skipped < startOffset) {
+                    val n = stream.skip(startOffset - skipped)
+                    if (n <= 0) break
+                    skipped += n
+                }
+
+                var offset = startOffset
+                val buffer = ByteArray(ctx.chunkSize)
+                while (!ctx.cancelled && offset < ctx.totalBytes) {
+                    val read = stream.read(buffer)
+                    if (read <= 0) break
+                    val slice = if (read == buffer.size) buffer else buffer.copyOf(read)
+                    val b64 = Base64.getEncoder().encodeToString(slice)
+
+                    val sent = sendEnvelope(
+                        Envelope.create(
+                            module = ModuleId.M02ResumableTransfer,
+                            sourceDevice = localDeviceId(),
+                            payload = Payload.of(
+                                PayloadTypes.TRANSFER_CHUNK_META,
+                                TransferChunkMetaData(
+                                    transferId = ctx.transferId,
+                                    offset = offset,
+                                    length = read,
+                                    dataB64 = b64
+                                )
                             )
                         )
                     )
-                )
-                if (!sent) {
-                    updateState(ctx.transferId) {
-                        it.copy(status = TransferStatus.FAILED, error = "Bağlantı kesildi — kaldığı yerden devam edilebilir")
+                    if (!sent) {
+                        updateState(ctx.transferId) {
+                            it.copy(status = TransferStatus.FAILED, error = "Bağlantı kesildi")
+                        }
+                        return
                     }
-                    return
+                    offset += read
+                    updateState(ctx.transferId) { it.copy(transferredBytes = offset) }
                 }
-                offset += read
-                updateState(ctx.transferId) { it.copy(transferredBytes = offset) }
-            }
 
-            if (!ctx.cancelled) {
-                updateState(ctx.transferId) { it.copy(status = TransferStatus.VERIFYING) }
-                sendEnvelope(
-                    Envelope.create(
-                        module = ModuleId.M02ResumableTransfer,
-                        sourceDevice = localDeviceId(),
-                        payload = Payload.of(
-                            PayloadTypes.TRANSFER_COMPLETE,
-                            TransferCompleteData(transferId = ctx.transferId, verifiedSha256 = true)
+                if (!ctx.cancelled) {
+                    updateState(ctx.transferId) { it.copy(status = TransferStatus.VERIFYING) }
+                    sendEnvelope(
+                        Envelope.create(
+                            module = ModuleId.M02ResumableTransfer,
+                            sourceDevice = localDeviceId(),
+                            payload = Payload.of(
+                                PayloadTypes.TRANSFER_COMPLETE,
+                                TransferCompleteData(transferId = ctx.transferId, verifiedSha256 = true)
+                            )
                         )
                     )
-                )
+                }
+            }
+        }.onFailure {
+            updateState(ctx.transferId) {
+                it.copy(status = TransferStatus.FAILED, error = "Aktarım kesintiye uğradı")
             }
         }
     }
 
     private suspend fun handleInboundOffer(offer: TransferOfferData, sourceDevice: String) = withContext(Dispatchers.IO) {
-        val safeRelative = sanitizeRelativePath(offer.relativePath)
-        val finalFile = File(inboundDir, safeRelative).apply { parentFile?.mkdirs() }
-        val partFile = File(finalFile.parentFile, "${finalFile.name}$PART_SUFFIX")
+        runCatching {
+            val safeRelative = sanitizeRelativePath(offer.relativePath)
+            val finalFile = File(inboundDir, safeRelative).apply { parentFile?.mkdirs() }
+            val partFile = File(finalFile.parentFile, "${finalFile.name}$PART_SUFFIX")
 
-        val resumeOffset = if (partFile.exists() && partFile.length() <= offer.totalBytes) {
-            partFile.length()
-        } else {
-            0L
-        }
+            val resumeOffset = if (partFile.exists() && partFile.length() <= offer.totalBytes) {
+                partFile.length()
+            } else {
+                0L
+            }
 
-        inboundContexts[offer.transferId] = InboundJobContext(
-            offer = offer,
-            partFile = partFile,
-            finalFile = finalFile
-        )
-
-        upsertState(
-            TransferItemState(
-                transferId = offer.transferId,
-                relativePath = safeRelative,
-                direction = TransferDirection.INBOUND,
-                totalBytes = offer.totalBytes,
-                transferredBytes = resumeOffset,
-                sha256Hex = offer.sha256Hex,
-                status = TransferStatus.TRANSFERRING
+            inboundContexts[offer.transferId] = InboundJobContext(
+                offer = offer,
+                partFile = partFile,
+                finalFile = finalFile
             )
-        )
 
-        sendEnvelope(
-            Envelope.create(
-                module = ModuleId.M02ResumableTransfer,
-                sourceDevice = localDeviceId(),
-                targetDevice = sourceDevice,
-                payload = Payload.of(
-                    PayloadTypes.TRANSFER_RESUME_ACK,
-                    TransferResumeAckData(
-                        transferId = offer.transferId,
-                        resumeOffset = resumeOffset,
-                        accepted = true
-                    )
+            upsertState(
+                TransferItemState(
+                    transferId = offer.transferId,
+                    relativePath = safeRelative,
+                    direction = TransferDirection.INBOUND,
+                    totalBytes = offer.totalBytes,
+                    transferredBytes = resumeOffset,
+                    sha256Hex = offer.sha256Hex,
+                    status = TransferStatus.TRANSFERRING
                 )
             )
-        )
-    }
 
-    private suspend fun handleInboundChunk(chunk: TransferChunkMetaData, sourceDevice: String) = withContext(Dispatchers.IO) {
-        val ctx = inboundContexts[chunk.transferId] ?: return@withContext
-        val raw = Base64.getDecoder().decode(chunk.dataB64)
-        RandomAccessFile(ctx.partFile, "rw").use { raf ->
-            raf.seek(chunk.offset)
-            raf.write(raw, 0, raw.size)
-        }
-
-        val currentLen = ctx.partFile.length()
-        updateState(chunk.transferId) { it.copy(transferredBytes = currentLen) }
-
-        if (currentLen >= ctx.offer.totalBytes) {
-            updateState(chunk.transferId) { it.copy(status = TransferStatus.VERIFYING) }
-            val (actualHash, _) = computeFileSha256(ctx.partFile)
-            val verified = actualHash.equals(ctx.offer.sha256Hex, ignoreCase = true)
-            if (verified) {
-                if (ctx.finalFile.exists()) ctx.finalFile.delete()
-                ctx.partFile.renameTo(ctx.finalFile)
-            }
-            updateState(chunk.transferId) {
-                it.copy(
-                    status = if (verified) TransferStatus.COMPLETED else TransferStatus.FAILED,
-                    verifiedSha256 = verified,
-                    error = if (verified) null else "SHA-256 uyuşmadı"
-                )
-            }
-            inboundContexts.remove(chunk.transferId)
             sendEnvelope(
                 Envelope.create(
                     module = ModuleId.M02ResumableTransfer,
                     sourceDevice = localDeviceId(),
                     targetDevice = sourceDevice,
                     payload = Payload.of(
-                        PayloadTypes.TRANSFER_COMPLETE,
-                        TransferCompleteData(transferId = chunk.transferId, verifiedSha256 = verified)
+                        PayloadTypes.TRANSFER_RESUME_ACK,
+                        TransferResumeAckData(
+                            transferId = offer.transferId,
+                            resumeOffset = resumeOffset,
+                            accepted = true
+                        )
                     )
                 )
             )
         }
     }
 
-    private fun resolveDisplayName(uri: Uri): String? {
-        return context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-            if (cursor.moveToFirst()) cursor.getString(0) else null
+    private suspend fun handleInboundChunk(chunk: TransferChunkMetaData, sourceDevice: String) = withContext(Dispatchers.IO) {
+        runCatching {
+            val ctx = inboundContexts[chunk.transferId] ?: return@withContext
+            val raw = runCatching { Base64.getDecoder().decode(chunk.dataB64) }.getOrNull() ?: return@withContext
+            RandomAccessFile(ctx.partFile, "rw").use { raf ->
+                raf.seek(chunk.offset.coerceAtLeast(0L))
+                raf.write(raw, 0, raw.size)
+            }
+
+            val currentLen = ctx.partFile.length()
+            updateState(chunk.transferId) { it.copy(transferredBytes = currentLen) }
+
+            if (currentLen >= ctx.offer.totalBytes) {
+                updateState(chunk.transferId) { it.copy(status = TransferStatus.VERIFYING) }
+                val (actualHash, _) = computeFileSha256(ctx.partFile)
+                val verified = actualHash.equals(ctx.offer.sha256Hex, ignoreCase = true)
+                if (verified) {
+                    if (ctx.finalFile.exists()) ctx.finalFile.delete()
+                    ctx.partFile.renameTo(ctx.finalFile)
+                }
+                updateState(chunk.transferId) {
+                    it.copy(
+                        status = if (verified) TransferStatus.COMPLETED else TransferStatus.FAILED,
+                        verifiedSha256 = verified,
+                        error = if (verified) null else "Dosya doğrulaması başarısız"
+                    )
+                }
+                inboundContexts.remove(chunk.transferId)
+                sendEnvelope(
+                    Envelope.create(
+                        module = ModuleId.M02ResumableTransfer,
+                        sourceDevice = localDeviceId(),
+                        targetDevice = sourceDevice,
+                        payload = Payload.of(
+                            PayloadTypes.TRANSFER_COMPLETE,
+                            TransferCompleteData(transferId = chunk.transferId, verifiedSha256 = verified)
+                        )
+                    )
+                )
+            }
+        }.onFailure {
+            updateState(chunk.transferId) {
+                it.copy(status = TransferStatus.FAILED, error = "Dosya yazılamadı")
+            }
         }
+    }
+
+    private fun resolveDisplayName(uri: Uri): String? {
+        return runCatching {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) else null
+            }
+        }.getOrNull()
     }
 
     private fun sanitizeRelativePath(raw: String): String {
         val parts = raw.replace('\\', '/').split("/").filter { it.isNotBlank() && it != "." && it != ".." }
-        return if (parts.isEmpty()) "received_file.bin" else parts.joinToString("/")
+        return if (parts.isEmpty()) "alinan_dosya.bin" else parts.joinToString("/")
     }
 
     private fun upsertState(item: TransferItemState) {

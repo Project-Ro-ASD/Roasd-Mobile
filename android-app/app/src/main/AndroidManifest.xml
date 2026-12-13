@@ -75,12 +75,12 @@
             </intent-filter>
         </activity>
 
-        <!-- Persistent Core Orchestrator Service (M01..M20) -->
+        <!-- Persistent Core Orchestrator Service -->
         <service
             android:name=".core.RoasdCoreService"
             android:enabled="true"
             android:exported="false"
-            android:foregroundServiceType="connectedDevice|dataSync" />
+            android:foregroundServiceType="connectedDevice|dataSync|mediaProjection|camera|microphone" />
 
         <!-- Bidirectional Notifications & Local OTP Capture Bridge (M12, M13) -->
         <service

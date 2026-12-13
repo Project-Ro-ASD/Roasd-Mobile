@@ -74,7 +74,13 @@ pub async fn run_http_api(
 
 async fn get_status(State(state): State<Arc<DaemonState>>) -> Json<DaemonStatusResponse> {
     let snap = state.transport.snapshot().await;
-    let peer = state.connected_peer.read().await.clone();
+    let peer = state.transport.connected_peer_info().await;
+    {
+        let mut cached = state.connected_peer.write().await;
+        if cached.as_ref().map(|d| &d.device_id) != peer.as_ref().map(|d| &d.device_id) {
+            *cached = peer.clone();
+        }
+    }
 
     Json(DaemonStatusResponse {
         daemon_version: env!("CARGO_PKG_VERSION").to_string(),

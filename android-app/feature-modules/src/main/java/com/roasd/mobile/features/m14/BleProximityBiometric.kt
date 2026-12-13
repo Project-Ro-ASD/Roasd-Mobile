@@ -1,5 +1,6 @@
 package com.roasd.mobile.features.m14
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothManager
 import android.bluetooth.le.AdvertiseCallback
@@ -7,6 +8,9 @@ import android.bluetooth.le.AdvertiseData
 import android.bluetooth.le.AdvertiseSettings
 import android.bluetooth.le.BluetoothLeAdvertiser
 import android.content.Context
+import android.content.ContextWrapper
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.ParcelUuid
 import android.util.Base64
 import androidx.biometric.BiometricManager
@@ -41,7 +45,7 @@ data class ProximityState(
 )
 
 /**
- * Pure RSSI exponential smoothing and proximity zone classifier matching Fedora `roasd-smart`.
+ * Pure RSSI exponential smoothing and proximity zone classifier matching desktop daemon.
  */
 object ProximityRssiTracker {
     fun smooth(previous: Float, rawRssi: Int, alpha: Float = 0.35f): Float =
@@ -56,8 +60,7 @@ object ProximityRssiTracker {
 }
 
 /**
- * M14: BLE Proximity Beacon (`BluetoothLeAdvertiser`) + Samsung Galaxy S24 FE
- * `BiometricPrompt` (under-display fingerprint) unlock approval controller.
+ * BLE Proximity Beacon (`BluetoothLeAdvertiser`) + `BiometricPrompt` unlock approval controller.
  */
 class BleProximityBiometric(
     private val context: Context,
@@ -65,34 +68,89 @@ class BleProximityBiometric(
 ) {
     companion object {
         val ROASD_BLE_SERVICE_UUID: UUID = UUID.fromString("0000A5D0-0000-1000-8000-00805F9B34FB")
+
+        /**
+         * Safely unwraps a [Context] chain to locate a hosting [FragmentActivity] without ever
+         * performing an unsafe cast that could throw [ClassCastException].
+         */
+        fun findFragmentActivity(context: Context?): FragmentActivity? {
+            var current = context
+            var guard = 0
+            while (current != null && guard < 16) {
+                if (current is FragmentActivity) return current
+                current = (current as? ContextWrapper)?.baseContext
+                guard++
+            }
+            return null
+        }
     }
 
-    private val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+    private val appContext: Context = context.applicationContext
+    private val bluetoothManager: BluetoothManager? =
+        runCatching { appContext.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager }.getOrNull()
+
+    @Volatile
     private var advertiser: BluetoothLeAdvertiser? = null
+
+    @Volatile
     private var advertiseCallback: AdvertiseCallback? = null
 
     private val _state = MutableStateFlow(ProximityState())
     val state: StateFlow<ProximityState> = _state.asStateFlow()
 
-    fun isBiometricAvailable(): Boolean {
-        val bm = BiometricManager.from(context)
+    fun hasBluetoothAdvertisePermission(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            runCatching {
+                ContextCompat.checkSelfPermission(
+                    appContext,
+                    Manifest.permission.BLUETOOTH_ADVERTISE,
+                ) == PackageManager.PERMISSION_GRANTED
+            }.getOrDefault(false)
+        } else {
+            true
+        }
+    }
+
+    fun isBiometricAvailable(): Boolean = runCatching {
+        val bm = BiometricManager.from(appContext)
         val res = bm.canAuthenticate(
             BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.BIOMETRIC_WEAK,
         )
-        return res == BiometricManager.BIOMETRIC_SUCCESS
-    }
+        res == BiometricManager.BIOMETRIC_SUCCESS
+    }.getOrDefault(false)
 
     @SuppressLint("MissingPermission")
     fun startBeacon() {
-        val adapter = bluetoothManager?.adapter
-        if (adapter == null || !adapter.isEnabled) {
-            _state.value = _state.value.copy(lastError = "Bluetooth kapalı veya desteklenmiyor")
+        if (!hasBluetoothAdvertisePermission()) {
+            _state.value = _state.value.copy(
+                isAdvertising = false,
+                lastError = "Yakınlık kilidi için Bluetooth yayın izni gerekli.",
+            )
             return
         }
-        val bleAdvertiser = adapter.bluetoothLeAdvertiser
-        if (bleAdvertiser == null) {
-            _state.value = _state.value.copy(lastError = "BLE reklam (Advertising) desteklenmiyor")
+
+        val adapter = runCatching { bluetoothManager?.adapter }.getOrNull()
+        val isEnabled = runCatching { adapter?.isEnabled == true }.getOrDefault(false)
+        if (adapter == null || !isEnabled) {
+            _state.value = _state.value.copy(
+                isAdvertising = false,
+                lastError = "Bluetooth kapalı veya bu cihazda desteklenmiyor.",
+            )
             return
+        }
+
+        val bleAdvertiser = runCatching { adapter.bluetoothLeAdvertiser }.getOrNull()
+        if (bleAdvertiser == null) {
+            _state.value = _state.value.copy(
+                isAdvertising = false,
+                lastError = "Bluetooth LE yakınlık yayını bu cihazda desteklenmiyor.",
+            )
+            return
+        }
+
+        // Stop any existing advertising callback cleanly before restarting.
+        if (advertiseCallback != null) {
+            stopBeacon()
         }
 
         val settings = AdvertiseSettings.Builder()
@@ -112,140 +170,191 @@ class BleProximityBiometric(
             }
 
             override fun onStartFailure(errorCode: Int) {
+                advertiseCallback = null
+                advertiser = null
                 _state.value = _state.value.copy(
                     isAdvertising = false,
-                    lastError = "BLE beacon başlatılamadı (kod: $errorCode)",
+                    lastError = "Yakınlık sinyali başlatılamadı (kod: $errorCode).",
                 )
             }
         }
 
         advertiser = bleAdvertiser
         advertiseCallback = callback
-        runCatching {
+        try {
             bleAdvertiser.startAdvertising(settings, data, callback)
-        }.onFailure { ex ->
-            _state.value = _state.value.copy(lastError = ex.message ?: "BLUETOOTH_ADVERTISE izni gerekli")
+        } catch (_: SecurityException) {
+            advertiseCallback = null
+            advertiser = null
+            _state.value = _state.value.copy(
+                isAdvertising = false,
+                lastError = "Bluetooth yayın izni gerekli.",
+            )
+        } catch (t: Throwable) {
+            advertiseCallback = null
+            advertiser = null
+            _state.value = _state.value.copy(
+                isAdvertising = false,
+                lastError = t.localizedMessage ?: "Yakınlık sinyali başlatılamadı.",
+            )
         }
     }
 
     @SuppressLint("MissingPermission")
     fun stopBeacon() {
         val cb = advertiseCallback
-        if (cb != null) {
-            runCatching { advertiser?.stopAdvertising(cb) }
-        }
+        val adv = advertiser
         advertiseCallback = null
         advertiser = null
+        if (cb != null && adv != null && hasBluetoothAdvertisePermission()) {
+            runCatching { adv.stopAdvertising(cb) }
+        }
         _state.value = _state.value.copy(isAdvertising = false)
     }
 
     /**
-     * Updates smoothed RSSI telemetry and reports `proximity_telemetry` to Fedora.
+     * Updates smoothed RSSI telemetry and reports `proximity_telemetry` to desktop daemon.
      */
     fun reportRssiSample(rawRssiDbm: Int) {
-        val smoothed = ProximityRssiTracker.smooth(_state.value.smoothedRssi, rawRssiDbm)
-        val zone = ProximityRssiTracker.classifyZone(smoothed)
-        _state.value = _state.value.copy(
-            rssiDbm = rawRssiDbm,
-            smoothedRssi = smoothed,
-            zone = zone,
-        )
-        bridge.sendJson(FeatureModuleIds.M14_BLE_PROXIMITY_LOCK, "proximity_telemetry") {
-            put("rssi_dbm", rawRssiDbm)
-            put("smoothed_rssi", smoothed.toDouble())
-            put("distance_zone", zone.wireValue)
+        runCatching {
+            val smoothed = ProximityRssiTracker.smooth(_state.value.smoothedRssi, rawRssiDbm)
+            val zone = ProximityRssiTracker.classifyZone(smoothed)
+            _state.value = _state.value.copy(
+                rssiDbm = rawRssiDbm,
+                smoothedRssi = smoothed,
+                zone = zone,
+            )
+            bridge.sendJson(FeatureModuleIds.M14_BLE_PROXIMITY_LOCK, "proximity_telemetry") {
+                put("rssi_dbm", rawRssiDbm)
+                put("smoothed_rssi", smoothed.toDouble())
+                put("distance_zone", zone.wireValue)
+            }
         }
     }
 
     fun handleIncomingEnvelope(type: String, data: JSONObject) {
-        when (type) {
-            "proximity_telemetry" -> {
-                val rssi = data.optInt("rssi_dbm", _state.value.rssiDbm)
-                val smoothed = data.optDouble("smoothed_rssi", _state.value.smoothedRssi.toDouble()).toFloat()
-                val zoneWire = data.optString("distance_zone", ProximityZone.NEAR.wireValue)
-                val zone = ProximityZone.entries.firstOrNull { it.wireValue == zoneWire }
-                    ?: ProximityRssiTracker.classifyZone(smoothed)
-                _state.value = _state.value.copy(
-                    rssiDbm = rssi,
-                    smoothedRssi = smoothed,
-                    zone = zone,
-                )
-            }
-            "biometric_unlock_approval" -> {
-                val nonce = data.optString("challenge_nonce")
-                if (nonce.isNotBlank()) {
-                    _state.value = _state.value.copy(pendingChallengeNonce = nonce)
+        runCatching {
+            when (type) {
+                "proximity_telemetry" -> {
+                    val rssi = data.optInt("rssi_dbm", _state.value.rssiDbm)
+                    val smoothed = data.optDouble("smoothed_rssi", _state.value.smoothedRssi.toDouble()).toFloat()
+                    val zoneWire = data.optString("distance_zone", ProximityZone.NEAR.wireValue)
+                    val zone = ProximityZone.entries.firstOrNull { it.wireValue == zoneWire }
+                        ?: ProximityRssiTracker.classifyZone(smoothed)
+                    _state.value = _state.value.copy(
+                        rssiDbm = rssi,
+                        smoothedRssi = smoothed,
+                        zone = zone,
+                    )
+                }
+                "biometric_unlock_approval" -> {
+                    val nonce = data.optString("challenge_nonce")
+                    if (nonce.isNotBlank()) {
+                        _state.value = _state.value.copy(pendingChallengeNonce = nonce)
+                    }
                 }
             }
         }
     }
 
     /**
-     * Displays Samsung Galaxy S24 FE fingerprint BiometricPrompt and sends signed approval to Fedora.
+     * Convenience overload that safely resolves [FragmentActivity] from any [Context].
+     */
+    fun promptBiometricUnlock(
+        hostContext: Context,
+        challengeNonce: String,
+    ) {
+        promptBiometricUnlock(findFragmentActivity(hostContext), challengeNonce)
+    }
+
+    /**
+     * Displays biometric unlock prompt safely and sends signed approval to desktop daemon.
      */
     fun promptBiometricUnlock(
         activity: FragmentActivity?,
         challengeNonce: String,
     ) {
-        if (activity == null) {
-            // Non-FragmentActivity host fallback: reject safely instead of crashing
+        val resolvedActivity = activity ?: findFragmentActivity(context)
+        if (resolvedActivity == null || resolvedActivity.isFinishing || resolvedActivity.isDestroyed) {
             dispatchApproval(challengeNonce, approved = false)
-            _state.value = _state.value.copy(lastError = "BiometricPrompt için FragmentActivity gerekli")
+            _state.value = _state.value.copy(
+                lastAuthResult = "Biyometrik doğrulama başlatılamadı",
+                lastError = "Biyometrik doğrulama bu ekranda açılamadı. Uygulamayı yeniden açıp tekrar deneyin.",
+            )
             return
         }
 
-        val executor = ContextCompat.getMainExecutor(activity)
-        val prompt = BiometricPrompt(
-            activity,
-            executor,
-            object : BiometricPrompt.AuthenticationCallback() {
-                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                    dispatchApproval(challengeNonce, approved = true)
-                    _state.value = _state.value.copy(
-                        pendingChallengeNonce = null,
-                        lastAuthResult = "Parmak izi onaylandı — Fedora kilidi açılıyor",
-                        lastError = null,
-                    )
-                }
-
-                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                    dispatchApproval(challengeNonce, approved = false)
-                    _state.value = _state.value.copy(
-                        pendingChallengeNonce = null,
-                        lastAuthResult = "Biyometrik onay iptal edildi: $errString",
-                    )
-                }
-
-                override fun onAuthenticationFailed() {
-                    _state.value = _state.value.copy(lastAuthResult = "Parmak izi eşleşmedi, tekrar deneyin")
-                }
-            },
-        )
-
-        val promptInfo = BiometricPrompt.PromptInfo.Builder()
-            .setTitle("Fedora Oturum Kilidini Aç")
-            .setSubtitle("Galaxy S24 FE parmak izi ile Roasd-Mobile isteğini onaylayın")
-            .setNegativeButtonText("İptal")
-            .setAllowedAuthenticators(
-                BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.BIOMETRIC_WEAK,
+        if (!isBiometricAvailable()) {
+            dispatchApproval(challengeNonce, approved = false)
+            _state.value = _state.value.copy(
+                lastAuthResult = "Biyometrik kilit kullanılamıyor",
+                lastError = "Cihazda kayıtlı parmak izi veya biyometrik kilit bulunamadı.",
             )
-            .build()
+            return
+        }
 
-        prompt.authenticate(promptInfo)
+        try {
+            val executor = ContextCompat.getMainExecutor(resolvedActivity)
+            val prompt = BiometricPrompt(
+                resolvedActivity,
+                executor,
+                object : BiometricPrompt.AuthenticationCallback() {
+                    override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                        dispatchApproval(challengeNonce, approved = true)
+                        _state.value = _state.value.copy(
+                            pendingChallengeNonce = null,
+                            lastAuthResult = "Parmak izi onaylandı — bilgisayar kilidi açılıyor",
+                            lastError = null,
+                        )
+                    }
+
+                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                        dispatchApproval(challengeNonce, approved = false)
+                        _state.value = _state.value.copy(
+                            pendingChallengeNonce = null,
+                            lastAuthResult = "Biyometrik onay iptal edildi: $errString",
+                        )
+                    }
+
+                    override fun onAuthenticationFailed() {
+                        _state.value = _state.value.copy(lastAuthResult = "Parmak izi eşleşmedi, tekrar deneyin")
+                    }
+                },
+            )
+
+            val promptInfo = BiometricPrompt.PromptInfo.Builder()
+                .setTitle("Bilgisayar Kilidini Aç")
+                .setSubtitle("Parmak iziniz ile kilit açma isteğini onaylayın")
+                .setNegativeButtonText("İptal")
+                .setAllowedAuthenticators(
+                    BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.BIOMETRIC_WEAK,
+                )
+                .build()
+
+            prompt.authenticate(promptInfo)
+        } catch (t: Throwable) {
+            dispatchApproval(challengeNonce, approved = false)
+            _state.value = _state.value.copy(
+                lastAuthResult = "Biyometrik doğrulama başlatılamadı",
+                lastError = t.localizedMessage ?: "Biyometrik doğrulama açılırken hata oluştu.",
+            )
+        }
     }
 
     fun dispatchApproval(challengeNonce: String, approved: Boolean) {
-        val signature = if (approved) {
-            val digest = MessageDigest.getInstance("SHA-256")
-                .digest("roasd-biometric-v1:$challengeNonce".toByteArray(Charsets.UTF_8))
-            Base64.encodeToString(digest, Base64.NO_WRAP)
-        } else {
-            ""
-        }
-        bridge.sendJson(FeatureModuleIds.M14_BLE_PROXIMITY_LOCK, "biometric_unlock_approval") {
-            put("challenge_nonce", challengeNonce)
-            put("approved", approved)
-            put("signature_b64", signature)
+        runCatching {
+            val signature = if (approved) {
+                val digest = MessageDigest.getInstance("SHA-256")
+                    .digest("roasd-biometric-v1:$challengeNonce".toByteArray(Charsets.UTF_8))
+                Base64.encodeToString(digest, Base64.NO_WRAP)
+            } else {
+                ""
+            }
+            bridge.sendJson(FeatureModuleIds.M14_BLE_PROXIMITY_LOCK, "biometric_unlock_approval") {
+                put("challenge_nonce", challengeNonce)
+                put("approved", approved)
+                put("signature_b64", signature)
+            }
         }
     }
 }

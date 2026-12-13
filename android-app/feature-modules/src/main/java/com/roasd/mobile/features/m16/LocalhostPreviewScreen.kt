@@ -4,19 +4,14 @@ import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
-import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -26,17 +21,20 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.roasd.mobile.features.bridge.FeatureBridge
 import com.roasd.mobile.features.bridge.FeatureModuleIds
 import com.roasd.mobile.features.bridge.optStringOrNull
 import com.roasd.mobile.features.bridge.sendJson
-import com.roasd.mobile.features.ui.FeatureCard
-import com.roasd.mobile.features.ui.ModuleHeaderBanner
-import com.roasd.mobile.features.ui.StatusPill
+import com.roasd.mobile.features.ui.CleanActionButton
+import com.roasd.mobile.features.ui.CleanCard
+import com.roasd.mobile.features.ui.CleanChoiceRow
+import com.roasd.mobile.features.ui.CleanStatusPill
 import org.json.JSONObject
 
 data class ActivePortTunnel(
@@ -45,15 +43,8 @@ data class ActivePortTunnel(
     val previewUrl: String,
 )
 
-private val QuickDevPorts = listOf(
-    3000 to "React / Next",
-    5173 to "Vite Dev",
-    8000 to "FastAPI / Django",
-    8080 to "Backend HTTP",
-    47892 to "Roasd Web UI",
-)
+private val QuickSitePorts = listOf(3000, 5173, 8000, 8080)
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun LocalhostPreviewScreen(
     bridge: FeatureBridge,
@@ -64,8 +55,6 @@ fun LocalhostPreviewScreen(
     val incoming by bridge.incomingEvents.collectAsState()
 
     var portText by remember { mutableStateOf("5173") }
-    var labelText by remember { mutableStateOf("Vite Frontend") }
-    var qrUrlInput by remember { mutableStateOf("") }
     var tunnels by remember { mutableStateOf<List<ActivePortTunnel>>(emptyList()) }
 
     fun openUrlInBrowser(url: String) {
@@ -83,7 +72,7 @@ fun LocalhostPreviewScreen(
             val data = env.dataAsJsonObject()
             val action = data.optString("action")
             val port = data.optInt("local_port", 0)
-            val label = data.optString("label", "Port $port")
+            val label = data.optString("label", "Site $port")
             val previewUrl = data.optStringOrNull("preview_url") ?: "http://$host:$port"
             when (action) {
                 "open" -> if (port > 0) {
@@ -95,16 +84,16 @@ fun LocalhostPreviewScreen(
         }
     }
 
-    fun requestOpenTunnel(port: Int, label: String) {
+    fun requestOpenTunnel(port: Int) {
         val preview = "http://${host.ifBlank { "127.0.0.1" }}:$port"
+        val label = "Site $port"
         bridge.sendJson(FeatureModuleIds.M16_LOCALHOST_TUNNEL, "tunnel_control") {
             put("action", "open")
             put("local_port", port)
-            put("label", label.ifBlank { "Port $port" })
+            put("label", label)
             put("preview_url", preview)
         }
-        val item = ActivePortTunnel(port, label.ifBlank { "Port $port" }, preview)
-        tunnels = listOf(item) + tunnels.filterNot { it.localPort == port }
+        tunnels = listOf(ActivePortTunnel(port, label, preview)) + tunnels.filterNot { it.localPort == port }
     }
 
     fun requestCloseTunnel(port: Int) {
@@ -122,130 +111,87 @@ fun LocalhostPreviewScreen(
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
             .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        ModuleHeaderBanner(
-            moduleCode = "M16 · LOCALHOST TUNNEL",
-            title = "Localhost Port Önizleme",
-            description = "Fedora üzerindeki 127.0.0.1:<port> geliştirme sunucularını tek tıkla veya QR URL ile S24 FE tarayıcısında açın.",
-            statusLabel = "${tunnels.size} Aktif Tünel",
-            isActive = tunnels.isNotEmpty(),
-        )
-
-        FeatureCard(
-            title = "Yeni Port Tüneli Başlat",
-            subtitle = "Hedef Fedora sunucusu: ${host.ifBlank { "127.0.0.1" }}",
+        CleanCard(
+            title = "Yerel Site Önizleme",
+            subtitle = "Bilgisayarda geliştirdiğiniz siteyi telefonda açın",
+            trailing = {
+                CleanStatusPill(
+                    label = if (tunnels.isEmpty()) "Kapalı" else "${tunnels.size} açık",
+                    active = tunnels.isNotEmpty(),
+                )
+            },
         ) {
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                QuickDevPorts.forEach { (port, name) ->
-                    FilterChip(
-                        selected = portText == port.toString(),
-                        onClick = {
-                            portText = port.toString()
-                            labelText = name
-                        },
-                        label = { Text(":$port $name") },
-                    )
-                }
-            }
+            CleanChoiceRow(
+                options = QuickSitePorts,
+                selected = portText.toIntOrNull() ?: -1,
+                labelOf = { it.toString() },
+                onSelect = { portText = it.toString() },
+            )
 
-            Row(
+            OutlinedTextField(
+                value = portText,
+                onValueChange = { portText = it.filter { ch -> ch.isDigit() }.take(5) },
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                OutlinedTextField(
-                    value = portText,
-                    onValueChange = { portText = it.filter { ch -> ch.isDigit() }.take(5) },
-                    modifier = Modifier.weight(0.4f),
-                    singleLine = true,
-                    label = { Text("Port") },
-                )
-                OutlinedTextField(
-                    value = labelText,
-                    onValueChange = { labelText = it },
-                    modifier = Modifier.weight(0.6f),
-                    singleLine = true,
-                    label = { Text("Etiket") },
-                )
-            }
+                singleLine = true,
+                label = { Text("Site numarası") },
+            )
 
-            Button(
+            CleanActionButton(
+                label = "Başlat",
                 modifier = Modifier.fillMaxWidth(),
                 enabled = (portText.toIntOrNull() ?: 0) in 1..65535,
                 onClick = {
-                    val p = portText.toIntOrNull() ?: return@Button
-                    requestOpenTunnel(p, labelText)
+                    val p = portText.toIntOrNull() ?: return@CleanActionButton
+                    requestOpenTunnel(p)
                 },
-            ) {
-                Text("Tüneli Aç")
-            }
+            )
         }
 
-        FeatureCard(
-            title = "QR / Hızlı Önizleme Linki",
-            subtitle = "Fedora Desktop UI'daki QR kodundan gelen linki doğrudan açın",
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                OutlinedTextField(
-                    value = qrUrlInput,
-                    onValueChange = { qrUrlInput = it },
-                    modifier = Modifier.weight(1f),
-                    singleLine = true,
-                    label = { Text("http://192.168.x.x:5173/?token=…") },
-                )
-                FilledTonalButton(
-                    enabled = qrUrlInput.isNotBlank(),
-                    onClick = { openUrlInBrowser(qrUrlInput.trim()) },
-                ) {
-                    Text("Aç")
-                }
-            }
-        }
-
-        FeatureCard(
-            title = "Aktif Tüneller (${tunnels.size})",
-            subtitle = "Fedora `roasd-smart` üzerinden paylaşılan portlar",
+        CleanCard(
+            title = "Açık Siteler",
+            subtitle = if (tunnels.isEmpty()) "Henüz açık site yok" else "Telefonda önizleyebilirsiniz",
         ) {
             if (tunnels.isEmpty()) {
                 Text(
-                    text = "Açık tünel bulunmuyor. Yukarıdan bir port seçip tünel açabilirsiniz.",
+                    text = "Yukarıdan bir site numarası seçip başlatın.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             } else {
-                tunnels.forEach { tunnel ->
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                tunnels.forEachIndexed { idx, tunnel ->
+                    if (idx > 0) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = tunnel.label,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = tunnel.previewUrl,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Column {
-                                Text(
-                                    text = "${tunnel.label} (:${tunnel.localPort})",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                                Text(
-                                    text = tunnel.previewUrl,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.primary,
-                                )
-                            }
-                            StatusPill(label = "Açık", active = true)
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilledTonalButton(onClick = { openUrlInBrowser(tunnel.previewUrl) }) {
-                                Text("Tarayıcıda Önizle")
-                            }
-                            OutlinedButton(onClick = { requestCloseTunnel(tunnel.localPort) }) {
-                                Text("Kapat")
-                            }
+                            CleanActionButton(
+                                label = "Önizle",
+                                modifier = Modifier.weight(1f),
+                                onClick = { openUrlInBrowser(tunnel.previewUrl) },
+                            )
+                            CleanActionButton(
+                                label = "Durdur",
+                                isSecondary = true,
+                                onClick = { requestCloseTunnel(tunnel.localPort) },
+                            )
                         }
                     }
                 }

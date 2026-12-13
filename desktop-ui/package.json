@@ -11,6 +11,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@knadh/oat": "^1.1.0",
     "qrcode": "^1.5.4"
   },
   "devDependencies": {

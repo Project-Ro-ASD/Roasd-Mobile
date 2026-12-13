@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.BatteryManager
+import androidx.core.content.ContextCompat
 import com.roasd.mobile.features.bridge.FeatureBridge
 import com.roasd.mobile.features.bridge.FeatureModuleIds
 import com.roasd.mobile.features.bridge.sendJson
@@ -38,7 +39,7 @@ data class BatteryGuardEvaluation(
 )
 
 /**
- * Pure Kotlin 80% Samsung Battery Protection & thermal guard logic (directly unit-tested).
+ * Pure Kotlin 80% Battery Protection & thermal guard logic (directly unit-tested).
  */
 class BatteryGuardEvaluator(
     val overheatThresholdC: Float = 42.0f,
@@ -73,7 +74,7 @@ class BatteryGuardEvaluator(
             return BatteryGuardEvaluation(
                 alertKind = BatteryGuardAlertKind.CHARGE_LIMIT_REACHED,
                 shouldNotifyNow = triggerNow,
-                message = "Samsung %$limit Pil Koruması hedefine ulaşıldı (%${snapshot.percent}) — şarjı çıkarabilirsiniz.",
+                message = "Pil koruması %$limit hedefine ulaşıldı (%${snapshot.percent}) — şarjı çıkarabilirsiniz.",
             )
         }
 
@@ -97,6 +98,7 @@ class BatteryGuardEvaluator(
          * Normalizes Android `BATTERY_PROPERTY_CURRENT_NOW` across devices reporting µA vs mA.
          */
         fun normalizeCurrentToMa(rawCurrentNow: Int): Int {
+            if (rawCurrentNow == Int.MIN_VALUE) return 0
             return if (abs(rawCurrentNow) > 20_000) rawCurrentNow / 1000 else rawCurrentNow
         }
     }
@@ -115,18 +117,21 @@ data class BatteryMonitorUiState(
 )
 
 /**
- * M15: Live Samsung Galaxy S24 FE `BatteryManager` + Thermal + 80% Charge Guard monitor.
+ * Live `BatteryManager` + Thermal + Charge Guard monitor hardened for Android 14–17.
  */
 class BatteryThermalMonitor(
     private val context: Context,
     private val bridge: FeatureBridge,
 ) {
-    private val batteryManager = context.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+    private val appContext: Context = context.applicationContext
+    private val batteryManager: BatteryManager? =
+        runCatching { appContext.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager }.getOrNull()
     private val evaluator = BatteryGuardEvaluator()
 
     private val _state = MutableStateFlow(BatteryMonitorUiState())
     val state: StateFlow<BatteryMonitorUiState> = _state.asStateFlow()
 
+    @Volatile
     private var receiver: BroadcastReceiver? = null
 
     fun setChargeGuard(enabled: Boolean, limitPercent: Int = _state.value.chargeLimitPercent) {
@@ -148,7 +153,18 @@ class BatteryThermalMonitor(
             }
         }
         receiver = br
-        val sticky = context.registerReceiver(br, filter)
+        val sticky = try {
+            ContextCompat.registerReceiver(
+                appContext,
+                br,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+        } catch (_: Throwable) {
+            receiver = null
+            null
+        }
+
         if (sticky != null) {
             processBatteryIntent(sticky)
         } else {
@@ -157,77 +173,98 @@ class BatteryThermalMonitor(
     }
 
     fun stopMonitoring() {
-        receiver?.let { runCatching { context.unregisterReceiver(it) } }
+        val current = receiver
         receiver = null
+        if (current != null) {
+            try {
+                appContext.unregisterReceiver(current)
+            } catch (_: IllegalArgumentException) {
+                // Already unregistered — safe to ignore.
+            } catch (_: Throwable) {
+                // Prevent teardown crashes on any Android version.
+            }
+        }
     }
 
     fun pollNowAndDispatch() {
-        val sticky = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val sticky = runCatching {
+            appContext.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        }.getOrNull()
         if (sticky != null) {
             processBatteryIntent(sticky)
         }
     }
 
     fun handleIncomingTelemetry(data: JSONObject) {
-        val role = data.optString("device_role", "laptop")
-        if (role == "laptop") {
-            val laptopSnap = BatteryTelemetrySnapshot(
-                deviceRole = "laptop",
-                percent = data.optInt("percent", 0),
-                charging = data.optBoolean("charging", false),
-                currentMa = data.optInt("current_ma", 0),
-                voltageMv = data.optInt("voltage_mv", 0),
-                temperatureC = data.optDouble("temperature_c", 0.0).toFloat(),
-                chargeLimitPercent = if (data.isNull("charge_limit_percent")) null else data.optInt("charge_limit_percent"),
-            )
-            _state.value = _state.value.copy(laptop = laptopSnap)
+        runCatching {
+            val role = data.optString("device_role", "laptop")
+            if (role == "laptop") {
+                val laptopSnap = BatteryTelemetrySnapshot(
+                    deviceRole = "laptop",
+                    percent = data.optInt("percent", 0).coerceIn(0, 100),
+                    charging = data.optBoolean("charging", false),
+                    currentMa = data.optInt("current_ma", 0),
+                    voltageMv = data.optInt("voltage_mv", 0),
+                    temperatureC = data.optDouble("temperature_c", 0.0).toFloat(),
+                    chargeLimitPercent = if (data.isNull("charge_limit_percent")) null else data.optInt("charge_limit_percent"),
+                )
+                _state.value = _state.value.copy(laptop = laptopSnap)
+            }
         }
     }
 
     private fun processBatteryIntent(intent: Intent) {
-        val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
-        val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)
-        val pct = if (level >= 0) {
-            (level * 100) / scale
-        } else {
-            batteryManager.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY).coerceIn(0, 100)
-        }
+        runCatching {
+            val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+            val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)
+            val pct = if (level >= 0) {
+                ((level * 100) / scale).coerceIn(0, 100)
+            } else {
+                runCatching {
+                    batteryManager?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: 0
+                }.getOrDefault(0).coerceIn(0, 100)
+            }
 
-        val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, BatteryManager.BATTERY_STATUS_UNKNOWN)
-        val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
-            status == BatteryManager.BATTERY_STATUS_FULL
+            val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, BatteryManager.BATTERY_STATUS_UNKNOWN)
+            val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                status == BatteryManager.BATTERY_STATUS_FULL
 
-        val rawCurrent = batteryManager.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
-        val currentMa = BatteryGuardEvaluator.normalizeCurrentToMa(rawCurrent)
-        val voltageMv = intent.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0)
-        val tempTenths = intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 250)
-        val tempC = tempTenths / 10.0f
+            val rawCurrent = runCatching {
+                batteryManager?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) ?: 0
+            }.getOrDefault(0)
+            val currentMa = BatteryGuardEvaluator.normalizeCurrentToMa(rawCurrent)
+            val voltageMv = intent.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0)
+            val tempTenths = intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 250)
+            val tempC = tempTenths / 10.0f
 
-        val limit = if (_state.value.chargeGuardEnabled) _state.value.chargeLimitPercent else null
-        val snapshot = BatteryTelemetrySnapshot(
-            deviceRole = "phone",
-            percent = pct,
-            charging = charging,
-            currentMa = currentMa,
-            voltageMv = voltageMv,
-            temperatureC = tempC,
-            chargeLimitPercent = limit,
-        )
+            val limit = if (_state.value.chargeGuardEnabled) _state.value.chargeLimitPercent else null
+            val snapshot = BatteryTelemetrySnapshot(
+                deviceRole = "phone",
+                percent = pct,
+                charging = charging,
+                currentMa = currentMa,
+                voltageMv = voltageMv,
+                temperatureC = tempC,
+                chargeLimitPercent = limit,
+            )
 
-        val evaluation = evaluator.evaluate(snapshot)
-        _state.value = _state.value.copy(
-            phone = snapshot,
-            guardEvaluation = evaluation,
-        )
+            val evaluation = evaluator.evaluate(snapshot)
+            _state.value = _state.value.copy(
+                phone = snapshot,
+                guardEvaluation = evaluation,
+            )
 
-        bridge.sendJson(FeatureModuleIds.M15_BATTERY_THERMAL, "battery_telemetry") {
-            put("device_role", "phone")
-            put("percent", snapshot.percent)
-            put("charging", snapshot.charging)
-            put("current_ma", snapshot.currentMa)
-            put("voltage_mv", snapshot.voltageMv)
-            put("temperature_c", snapshot.temperatureC.toDouble())
-            put("charge_limit_percent", snapshot.chargeLimitPercent ?: JSONObject.NULL)
+            runCatching {
+                bridge.sendJson(FeatureModuleIds.M15_BATTERY_THERMAL, "battery_telemetry") {
+                    put("device_role", "phone")
+                    put("percent", snapshot.percent)
+                    put("charging", snapshot.charging)
+                    put("current_ma", snapshot.currentMa)
+                    put("voltage_mv", snapshot.voltageMv)
+                    put("temperature_c", snapshot.temperatureC.toDouble())
+                    put("charge_limit_percent", snapshot.chargeLimitPercent ?: JSONObject.NULL)
+                }
+            }
         }
     }
 }

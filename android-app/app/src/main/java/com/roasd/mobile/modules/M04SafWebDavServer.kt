@@ -38,15 +38,14 @@ data class WebDavServerState(
     val port: Int = RoasdPorts.WEBDAV_FS_HTTP,
     val url: String = "",
     val authToken: String = "",
-    val rootLabel: String = "RoasdDrop (Yerel)",
+    val rootLabel: String = "Paylaşılan Klasör",
     val readOnly: Boolean = false,
     val requestCount: Long = 0L,
     val lastError: String? = null
 )
 
 /**
- * Module M04: Lightweight Embedded Local HTTP/WebDAV Server over Android SAF DocumentFile.
- * Exposes S24 FE folders to Fedora GNOME Files / Dolphin over port 47893 with Bearer auth.
+ * Embedded Local HTTP/WebDAV Server over Android SAF DocumentFile.
  */
 class M04SafWebDavServer(
     private val context: Context,
@@ -55,6 +54,10 @@ class M04SafWebDavServer(
     private val sendEnvelope: suspend (Envelope) -> Boolean,
     private val port: Int = RoasdPorts.WEBDAV_FS_HTTP
 ) {
+    companion object {
+        private const val MAX_PUT_BODY_BYTES = 64 * 1024 * 1024 // 64 MiB safety cap
+    }
+
     private val _state = MutableStateFlow(WebDavServerState(port = port))
     val state: StateFlow<WebDavServerState> = _state.asStateFlow()
 
@@ -67,15 +70,19 @@ class M04SafWebDavServer(
     private var serverJob: Job? = null
 
     private val fallbackRoot: File by lazy {
-        File(context.filesDir, "RoasdDrop").apply { mkdirs() }
+        File(context.filesDir, "RoasdDrop").apply { runCatching { mkdirs() } }
     }
 
     fun setSafTreeUri(uri: Uri, label: String? = null) {
-        rootTreeUri = uri
-        val resolvedLabel = label ?: DocumentFile.fromTreeUri(context, uri)?.name ?: "S24 FE SAF Depolama"
-        _state.update { it.copy(rootLabel = resolvedLabel) }
-        if (_state.value.running) {
-            scope.launch { announceMountInfo() }
+        runCatching {
+            rootTreeUri = uri
+            val resolvedLabel = label
+                ?: runCatching { DocumentFile.fromTreeUri(context, uri)?.name }.getOrNull()
+                ?: "Seçili Klasör"
+            _state.update { it.copy(rootLabel = resolvedLabel) }
+            if (_state.value.running) {
+                scope.launch { runCatching { announceMountInfo() } }
+            }
         }
     }
 
@@ -98,18 +105,20 @@ class M04SafWebDavServer(
                         lastError = null
                     )
                 }
-                announceMountInfo()
+                runCatching { announceMountInfo() }
 
                 while (isActive && !ss.isClosed) {
                     val client = ss.accept()
                     launch(Dispatchers.IO) {
-                        client.use { handleClient(it, token, readOnly) }
+                        runCatching {
+                            client.use { handleClient(it, token, readOnly) }
+                        }
                     }
                 }
             } catch (_: CancellationException) {
                 // normal shutdown
-            } catch (e: Exception) {
-                _state.update { it.copy(running = false, lastError = e.message) }
+            } catch (_: Exception) {
+                _state.update { it.copy(running = false, lastError = "Dosya erişimi başlatılamadı") }
             } finally {
                 runCatching { serverSocket?.close() }
                 serverSocket = null
@@ -120,139 +129,151 @@ class M04SafWebDavServer(
 
     fun stop() {
         runCatching { serverSocket?.close() }
-        serverJob?.cancel()
+        runCatching { serverJob?.cancel() }
         serverJob = null
         _state.update { it.copy(running = false) }
     }
 
     suspend fun announceMountInfo() {
-        val current = _state.value
-        if (!current.running) return
-        sendEnvelope(
-            Envelope.create(
-                module = ModuleId.M04LiveFilesystem,
-                sourceDevice = localDeviceId(),
-                payload = Payload.of(
-                    PayloadTypes.FILESYSTEM_MOUNT_INFO,
-                    FilesystemMountInfoData(
-                        webdavUrl = current.url,
-                        authToken = current.authToken,
-                        rootLabel = current.rootLabel,
-                        readOnly = current.readOnly
+        runCatching {
+            val current = _state.value
+            if (!current.running) return
+            sendEnvelope(
+                Envelope.create(
+                    module = ModuleId.M04LiveFilesystem,
+                    sourceDevice = localDeviceId(),
+                    payload = Payload.of(
+                        PayloadTypes.FILESYSTEM_MOUNT_INFO,
+                        FilesystemMountInfoData(
+                            webdavUrl = current.url,
+                            authToken = current.authToken,
+                            rootLabel = current.rootLabel,
+                            readOnly = current.readOnly
+                        )
                     )
                 )
             )
-        )
+        }
     }
 
     private fun handleClient(socket: Socket, expectedToken: String, readOnly: Boolean) {
-        socket.soTimeout = 10_000
-        val input = BufferedInputStream(socket.getInputStream())
-        val output = socket.getOutputStream()
+        runCatching {
+            socket.soTimeout = 10_000
+            val input = BufferedInputStream(socket.getInputStream())
+            val output = socket.getOutputStream()
 
-        val requestLine = readAsciiLine(input) ?: return
-        val parts = requestLine.split(" ")
-        if (parts.size < 2) {
-            writeSimpleResponse(output, 400, "Bad Request", "Invalid HTTP request")
-            return
-        }
-        val method = parts[0].uppercase()
-        val rawPath = parts[1].substringBefore("?")
-        val decodedPath = URLDecoder.decode(rawPath, "UTF-8").trim('/')
-
-        val headers = mutableMapOf<String, String>()
-        while (true) {
-            val line = readAsciiLine(input) ?: break
-            if (line.isEmpty()) break
-            val idx = line.indexOf(':')
-            if (idx > 0) {
-                headers[line.substring(0, idx).trim().lowercase()] = line.substring(idx + 1).trim()
+            val requestLine = readAsciiLine(input) ?: return
+            val parts = requestLine.split(" ")
+            if (parts.size < 2) {
+                writeSimpleResponse(output, 400, "Bad Request", "Invalid HTTP request")
+                return
             }
-        }
+            val method = parts[0].uppercase()
+            val rawPath = parts[1].substringBefore("?")
+            val decodedPath = runCatching { URLDecoder.decode(rawPath, "UTF-8") }
+                .getOrDefault(rawPath)
+                .trim('/')
 
-        _state.update { it.copy(requestCount = it.requestCount + 1) }
-
-        if (method == "OPTIONS") {
-            val resp = buildString {
-                append("HTTP/1.1 200 OK\r\n")
-                append("DAV: 1, 2\r\n")
-                append("Allow: OPTIONS, PROPFIND, GET, HEAD, PUT, MKCOL, DELETE\r\n")
-                append("Content-Length: 0\r\n")
-                append("Connection: close\r\n\r\n")
-            }
-            output.write(resp.toByteArray(Charsets.US_ASCII))
-            output.flush()
-            return
-        }
-
-        val authHeader = headers["authorization"].orEmpty()
-        if (authHeader != "Bearer $expectedToken") {
-            val resp = buildString {
-                append("HTTP/1.1 401 Unauthorized\r\n")
-                append("WWW-Authenticate: Bearer realm=\"Roasd-Mobile WebDAV\"\r\n")
-                append("Content-Length: 12\r\n")
-                append("Connection: close\r\n\r\n")
-                append("Unauthorized")
-            }
-            output.write(resp.toByteArray(Charsets.US_ASCII))
-            output.flush()
-            return
-        }
-
-        val rootDoc = resolveRootDocument()
-        val depth = headers["depth"] ?: "1"
-        val contentLength = headers["content-length"]?.toIntOrNull() ?: 0
-
-        when (method) {
-            "PROPFIND" -> {
-                if (contentLength > 0) skipExact(input, contentLength)
-                handlePropfind(rootDoc, decodedPath, depth, output)
-            }
-            "GET", "HEAD" -> {
-                handleGet(rootDoc, decodedPath, headOnly = (method == "HEAD"), output = output)
-            }
-            "PUT" -> {
-                if (readOnly) {
-                    writeSimpleResponse(output, 403, "Forbidden", "Read-only mount")
-                    return
+            val headers = mutableMapOf<String, String>()
+            while (true) {
+                val line = readAsciiLine(input) ?: break
+                if (line.isEmpty()) break
+                val idx = line.indexOf(':')
+                if (idx > 0) {
+                    headers[line.substring(0, idx).trim().lowercase()] = line.substring(idx + 1).trim()
                 }
-                val body = readExact(input, contentLength)
-                handlePut(rootDoc, decodedPath, body, output)
             }
-            "MKCOL" -> {
-                if (readOnly) {
-                    writeSimpleResponse(output, 403, "Forbidden", "Read-only mount")
-                    return
+
+            _state.update { it.copy(requestCount = it.requestCount + 1) }
+
+            if (method == "OPTIONS") {
+                val resp = buildString {
+                    append("HTTP/1.1 200 OK\r\n")
+                    append("DAV: 1, 2\r\n")
+                    append("Allow: OPTIONS, PROPFIND, GET, HEAD, PUT, MKCOL, DELETE\r\n")
+                    append("Content-Length: 0\r\n")
+                    append("Connection: close\r\n\r\n")
                 }
-                handleMkcol(rootDoc, decodedPath, output)
+                output.write(resp.toByteArray(Charsets.US_ASCII))
+                output.flush()
+                return
             }
-            "DELETE" -> {
-                if (readOnly) {
-                    writeSimpleResponse(output, 403, "Forbidden", "Read-only mount")
-                    return
+
+            val authHeader = headers["authorization"].orEmpty()
+            if (authHeader != "Bearer $expectedToken") {
+                val resp = buildString {
+                    append("HTTP/1.1 401 Unauthorized\r\n")
+                    append("WWW-Authenticate: Bearer realm=\"Roasd\"\r\n")
+                    append("Content-Length: 12\r\n")
+                    append("Connection: close\r\n\r\n")
+                    append("Unauthorized")
                 }
-                handleDelete(rootDoc, decodedPath, output)
+                output.write(resp.toByteArray(Charsets.US_ASCII))
+                output.flush()
+                return
             }
-            else -> writeSimpleResponse(output, 405, "Method Not Allowed", "Unsupported WebDAV method")
+
+            val rootDoc = resolveRootDocument()
+            val depth = headers["depth"] ?: "1"
+            val contentLength = (headers["content-length"]?.toIntOrNull() ?: 0).coerceAtLeast(0)
+
+            when (method) {
+                "PROPFIND" -> {
+                    if (contentLength > 0) skipExact(input, contentLength)
+                    handlePropfind(rootDoc, decodedPath, depth, output)
+                }
+                "GET", "HEAD" -> {
+                    handleGet(rootDoc, decodedPath, headOnly = (method == "HEAD"), output = output)
+                }
+                "PUT" -> {
+                    if (readOnly) {
+                        writeSimpleResponse(output, 403, "Forbidden", "Read-only mount")
+                        return
+                    }
+                    if (contentLength > MAX_PUT_BODY_BYTES) {
+                        writeSimpleResponse(output, 413, "Payload Too Large", "Body exceeds limit")
+                        return
+                    }
+                    val body = readExact(input, contentLength)
+                    handlePut(rootDoc, decodedPath, body, output)
+                }
+                "MKCOL" -> {
+                    if (readOnly) {
+                        writeSimpleResponse(output, 403, "Forbidden", "Read-only mount")
+                        return
+                    }
+                    handleMkcol(rootDoc, decodedPath, output)
+                }
+                "DELETE" -> {
+                    if (readOnly) {
+                        writeSimpleResponse(output, 403, "Forbidden", "Read-only mount")
+                        return
+                    }
+                    handleDelete(rootDoc, decodedPath, output)
+                }
+                else -> writeSimpleResponse(output, 405, "Method Not Allowed", "Unsupported method")
+            }
         }
     }
 
     private fun resolveRootDocument(): DocumentFile {
         val uri = rootTreeUri
         if (uri != null) {
-            val doc = DocumentFile.fromTreeUri(context, uri)
-            if (doc != null && doc.exists()) return doc
+            val doc = runCatching { DocumentFile.fromTreeUri(context, uri) }.getOrNull()
+            if (doc != null && runCatching { doc.exists() }.getOrDefault(false)) return doc
         }
         return DocumentFile.fromFile(fallbackRoot)
     }
 
     private fun findDocument(root: DocumentFile, relativePath: String): DocumentFile? {
-        if (relativePath.isBlank()) return root
-        var cursor: DocumentFile = root
-        for (segment in relativePath.split("/").filter { it.isNotBlank() && it != "." && it != ".." }) {
-            cursor = cursor.findFile(segment) ?: return null
-        }
-        return cursor
+        return runCatching {
+            if (relativePath.isBlank()) return root
+            var cursor: DocumentFile = root
+            for (segment in relativePath.split("/").filter { it.isNotBlank() && it != "." && it != ".." }) {
+                cursor = cursor.findFile(segment) ?: return null
+            }
+            cursor
+        }.getOrNull()
     }
 
     private fun handlePropfind(root: DocumentFile, relativePath: String, depth: String, output: OutputStream) {
@@ -267,7 +288,7 @@ class M04SafWebDavServer(
         entries.add(baseHref to target)
 
         if (target.isDirectory && depth != "0") {
-            target.listFiles().forEach { child ->
+            runCatching { target.listFiles() }.getOrDefault(emptyArray()).forEach { child ->
                 val name = child.name ?: return@forEach
                 val childHref = if (baseHref.endsWith("/")) "$baseHref$name" else "$baseHref/$name"
                 entries.add((if (child.isDirectory) "$childHref/" else childHref) to child)
@@ -329,8 +350,10 @@ class M04SafWebDavServer(
         }
         output.write(header.toByteArray(Charsets.US_ASCII))
         if (!headOnly) {
-            context.contentResolver.openInputStream(target.uri)?.use { stream ->
-                stream.copyTo(output)
+            runCatching {
+                context.contentResolver.openInputStream(target.uri)?.use { stream ->
+                    stream.copyTo(output)
+                }
             }
         }
         output.flush()
@@ -353,13 +376,19 @@ class M04SafWebDavServer(
         val existing = parent.findFile(name)
         val target = existing ?: parent.createFile("application/octet-stream", name)
         if (target == null) {
-            writeSimpleResponse(output, 500, "Internal Server Error", "Cannot create SAF file")
+            writeSimpleResponse(output, 500, "Internal Server Error", "Cannot create file")
             return
         }
-        context.contentResolver.openOutputStream(target.uri, "wt")?.use { out ->
-            out.write(body)
+        val ok = runCatching {
+            context.contentResolver.openOutputStream(target.uri, "wt")?.use { out ->
+                out.write(body)
+            } != null
+        }.getOrDefault(false)
+        if (ok) {
+            writeSimpleResponse(output, if (existing != null) 204 else 201, if (existing != null) "No Content" else "Created", "")
+        } else {
+            writeSimpleResponse(output, 500, "Internal Server Error", "Write failed")
         }
-        writeSimpleResponse(output, if (existing != null) 204 else 201, if (existing != null) "No Content" else "Created", "")
     }
 
     private fun handleMkcol(root: DocumentFile, relativePath: String, output: OutputStream) {
@@ -384,22 +413,24 @@ class M04SafWebDavServer(
             writeSimpleResponse(output, 404, "Not Found", "Not found")
             return
         }
-        val deleted = target.delete()
+        val deleted = runCatching { target.delete() }.getOrDefault(false)
         if (deleted) writeSimpleResponse(output, 204, "No Content", "")
         else writeSimpleResponse(output, 500, "Internal Server Error", "Delete failed")
     }
 
     private fun writeSimpleResponse(output: OutputStream, statusCode: Int, reason: String, body: String) {
-        val bytes = body.toByteArray(Charsets.UTF_8)
-        val resp = buildString {
-            append("HTTP/1.1 $statusCode $reason\r\n")
-            append("Content-Type: text/plain; charset=utf-8\r\n")
-            append("Content-Length: ${bytes.size}\r\n")
-            append("Connection: close\r\n\r\n")
+        runCatching {
+            val bytes = body.toByteArray(Charsets.UTF_8)
+            val resp = buildString {
+                append("HTTP/1.1 $statusCode $reason\r\n")
+                append("Content-Type: text/plain; charset=utf-8\r\n")
+                append("Content-Length: ${bytes.size}\r\n")
+                append("Connection: close\r\n\r\n")
+            }
+            output.write(resp.toByteArray(Charsets.US_ASCII))
+            if (bytes.isNotEmpty()) output.write(bytes)
+            output.flush()
         }
-        output.write(resp.toByteArray(Charsets.US_ASCII))
-        if (bytes.isNotEmpty()) output.write(bytes)
-        output.flush()
     }
 
     private fun readAsciiLine(input: BufferedInputStream): String? {

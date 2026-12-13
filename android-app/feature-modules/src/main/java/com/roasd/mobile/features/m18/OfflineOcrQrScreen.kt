@@ -6,8 +6,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -15,12 +13,9 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
-import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -30,19 +25,22 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.roasd.mobile.features.bridge.FeatureBridge
 import com.roasd.mobile.features.bridge.FeatureModuleIds
 import com.roasd.mobile.features.bridge.sendJson
-import com.roasd.mobile.features.ui.FeatureCard
-import com.roasd.mobile.features.ui.ModuleHeaderBanner
-import com.roasd.mobile.features.ui.StatusPill
+import com.roasd.mobile.features.ui.CleanActionButton
+import com.roasd.mobile.features.ui.CleanCard
+import com.roasd.mobile.features.ui.CleanChoiceRow
+import com.roasd.mobile.features.ui.CleanStatusPill
+import com.roasd.mobile.features.ui.CleanToggleRow
 
 enum class OcrScanKind(val wireValue: String, val label: String) {
-    OCR_TEXT("ocr_text", "OCR Metin"),
+    OCR_TEXT("ocr_text", "Metin"),
     QR_CODE("qr_code", "QR Kod"),
     BARCODE("barcode", "Barkod"),
-    PDF_SCAN("pdf_scan", "Belge / PDF"),
+    PDF_SCAN("pdf_scan", "Belge"),
 }
 
 data class LocalScanHistoryEntry(
@@ -76,11 +74,10 @@ object OfflineCaptureAnalyzer {
             y += step
         }
         val contrastRatio = if (sampled > 0) (darkPixels * 100) / sampled else 0
-        return "[${kind.label} Yakalandı · ${bitmap.width}x${bitmap.height} (${pixels / 1000}K px, kontrast %$contrastRatio)] Metni aşağıda düzenleyip Fedora'ya gönderin."
+        return "[${kind.label} Yakalandı · ${bitmap.width}x${bitmap.height} (${pixels / 1000}K px, kontrast %$contrastRatio)] Metni aşağıda düzenleyip bilgisayara gönderin."
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun OfflineOcrQrScreen(
     bridge: FeatureBridge,
@@ -89,14 +86,16 @@ fun OfflineOcrQrScreen(
     var selectedKind by remember { mutableStateOf(OcrScanKind.OCR_TEXT) }
     var scannedContent by remember { mutableStateOf("") }
     var injectIntoActiveWindow by remember { mutableStateOf(true) }
-    var captureMeta by remember { mutableStateOf("Sıfır bulut maliyeti · tamamen cihaz içi işleme") }
+    var captureMeta by remember { mutableStateOf("Tarama tamamen telefonda yapılır, internet gerekmez") }
     var history by remember { mutableStateOf<List<LocalScanHistoryEntry>>(emptyList()) }
 
     val cameraPreviewLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.TakePicturePreview(),
     ) { bitmap ->
         if (bitmap != null) {
-            captureMeta = OfflineCaptureAnalyzer.inspectCapturedBitmap(bitmap, selectedKind)
+            captureMeta = runCatching {
+                OfflineCaptureAnalyzer.inspectCapturedBitmap(bitmap, selectedKind)
+            }.getOrDefault("Görüntü alındı")
             if (scannedContent.isBlank()) {
                 scannedContent = "Taranan ${selectedKind.label} içeriği"
             }
@@ -107,7 +106,7 @@ fun OfflineOcrQrScreen(
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
         if (granted) {
-            cameraPreviewLauncher.launch(null)
+            runCatching { cameraPreviewLauncher.launch(null) }
         }
     }
 
@@ -121,7 +120,7 @@ fun OfflineOcrQrScreen(
             put("inject_into_active_window", injectIntoActiveWindow)
         }
 
-        history = (listOf(LocalScanHistoryEntry(selectedKind, content, injectIntoActiveWindow)) + history).take(15)
+        history = (listOf(LocalScanHistoryEntry(selectedKind, content, injectIntoActiveWindow)) + history).take(10)
         scannedContent = ""
     }
 
@@ -130,44 +129,30 @@ fun OfflineOcrQrScreen(
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
             .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        ModuleHeaderBanner(
-            moduleCode = "M18 · OFFLINE OCR & QR INJECTOR",
-            title = "Çevrimdışı OCR & QR Tarayıcı",
-            description = "Belge metni, QR veya barkodu tamamen çevrimdışı yakalayıp doğrudan Fedora aktif penceresine yazdırır (wtype/ydotool).",
-            statusLabel = if (injectIntoActiveWindow) "Aktif Pencereye Yaz" else "Pano Modu",
-            isActive = true,
-        )
-
-        FeatureCard(
-            title = "Tarama Modu & Kamera Yakalama",
+        CleanCard(
+            title = "Belge ve QR Tarayıcı",
             subtitle = captureMeta,
         ) {
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                OcrScanKind.entries.forEach { kind ->
-                    FilterChip(
-                        selected = selectedKind == kind,
-                        onClick = { selectedKind = kind },
-                        label = { Text(kind.label) },
-                    )
-                }
-            }
-
-            FilledTonalButton(
+            CleanChoiceRow(
+                options = OcrScanKind.entries,
+                selected = selectedKind,
+                labelOf = { it.label },
+                onSelect = { selectedKind = it },
+            )
+            CleanActionButton(
+                label = "Tara",
                 modifier = Modifier.fillMaxWidth(),
-                onClick = { permissionLauncher.launch(Manifest.permission.CAMERA) },
-            ) {
-                Text("S24 FE Kamera ile Yakala (${selectedKind.label})")
-            }
+                onClick = {
+                    runCatching { permissionLauncher.launch(Manifest.permission.CAMERA) }
+                },
+            )
         }
 
-        FeatureCard(
-            title = "Metin Düzenleyici & Fedora Gönderimi",
-            subtitle = "Gönderim öncesi yakalanan metni düzenleyebilirsiniz",
+        CleanCard(
+            title = "Gönderilecek Metin",
+            subtitle = "Göndermeden önce düzenleyebilirsiniz",
         ) {
             OutlinedTextField(
                 value = scannedContent,
@@ -175,47 +160,32 @@ fun OfflineOcrQrScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 110.dp),
-                label = { Text("OCR / QR / Barkod içeriği") },
+                label = { Text("Taranan içerik") },
             )
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Fedora aktif penceresine yaz",
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.Medium,
-                    )
-                    Text(
-                        text = "Açıkken imlecin olduğu pencereye doğrudan yazılır; kapalıysa panoya kopyalanır.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Switch(
-                    checked = injectIntoActiveWindow,
-                    onCheckedChange = { injectIntoActiveWindow = it },
-                )
-            }
+            CleanToggleRow(
+                title = "Doğrudan yaz",
+                subtitle = "Açıkken bilgisayarda imlecin olduğu yere yazılır, kapalıyken panoya kopyalanır",
+                checked = injectIntoActiveWindow,
+                onCheckedChange = { injectIntoActiveWindow = it },
+            )
 
-            Button(
+            CleanActionButton(
+                label = "Gönder",
                 modifier = Modifier.fillMaxWidth(),
                 enabled = scannedContent.isNotBlank(),
                 onClick = { dispatchScanResult() },
-            ) {
-                Text(if (injectIntoActiveWindow) "Fedora Aktif Pencereye Yazdır" else "Fedora Panosuna Gönder")
-            }
+            )
         }
 
         if (history.isNotEmpty()) {
-            FeatureCard(
-                title = "Yerel Tarama Geçmişi (${history.size})",
-                subtitle = "Son gönderilen OCR & QR sonuçları",
+            CleanCard(
+                title = "Son Taramalar",
             ) {
-                history.forEach { item ->
+                history.take(5).forEachIndexed { idx, item ->
+                    if (idx > 0) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -225,16 +195,18 @@ fun OfflineOcrQrScreen(
                             Text(
                                 text = item.kind.label,
                                 style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Bold,
+                                fontWeight = FontWeight.SemiBold,
                             )
                             Text(
                                 text = item.content,
                                 style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
-                        StatusPill(
-                            label = if (item.injectedToWindow) "Yazıldı" else "Pano",
+                        CleanStatusPill(
+                            label = if (item.injectedToWindow) "Yazıldı" else "Panoda",
                             active = item.injectedToWindow,
                         )
                     }

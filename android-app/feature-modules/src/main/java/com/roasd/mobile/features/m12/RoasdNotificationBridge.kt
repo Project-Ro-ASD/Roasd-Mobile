@@ -44,10 +44,9 @@ private data class ReplyActionHandle(
 )
 
 /**
- * M12: Native Android Notification + Thumbnail + Inline Reply + Bidirectional DND bridge.
+ * Native Android Notification + Thumbnail + Inline Reply + Bidirectional DND bridge.
  *
- * Designed to be delegated to by `:app`'s `NotificationListenerService` so there are zero
- * circular dependencies or duplicate manifest service registrations.
+ * Delegated to by `:app`'s `NotificationListenerService`.
  */
 object RoasdNotificationBridge {
     private const val MAX_ARCHIVE_SIZE = 100
@@ -83,64 +82,68 @@ object RoasdNotificationBridge {
         sbn: StatusBarNotification,
         bridge: FeatureBridge,
     ) {
-        if (sbn.isOngoing) return
-        val pkg = sbn.packageName ?: return
-        if (pkg in _mutedPackages.value) return
+        runCatching {
+            if (sbn.isOngoing) return
+            val pkg = sbn.packageName ?: return
+            if (pkg in _mutedPackages.value) return
 
-        val notification = sbn.notification ?: return
-        val extras = notification.extras ?: Bundle.EMPTY
-        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
-        val body = (extras.getCharSequence(Notification.EXTRA_BIG_TEXT)
-            ?: extras.getCharSequence(Notification.EXTRA_TEXT))?.toString()?.trim().orEmpty()
+            val notification = sbn.notification ?: return
+            val extras = notification.extras ?: Bundle.EMPTY
+            val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+            val body = (extras.getCharSequence(Notification.EXTRA_BIG_TEXT)
+                ?: extras.getCharSequence(Notification.EXTRA_TEXT))?.toString()?.trim().orEmpty()
 
-        if (title.isBlank() && body.isBlank()) return
+            if (title.isBlank() && body.isBlank()) return
 
-        val appName = runCatching {
-            val appInfo = context.packageManager.getApplicationInfo(pkg, 0)
-            context.packageManager.getApplicationLabel(appInfo).toString()
-        }.getOrDefault(pkg.substringAfterLast('.'))
+            val appName = runCatching {
+                val appInfo = context.packageManager.getApplicationInfo(pkg, 0)
+                context.packageManager.getApplicationLabel(appInfo).toString()
+            }.getOrDefault(pkg.substringAfterLast('.'))
 
-        val replyHandle = extractReplyAction(notification)
-        if (replyHandle != null) {
-            replyHandles[sbn.key] = replyHandle
-        }
+            val replyHandle = extractReplyAction(notification)
+            if (replyHandle != null) {
+                replyHandles[sbn.key] = replyHandle
+            }
 
-        val thumbB64 = extractThumbnailBase64(context, notification, extras)
+            val thumbB64 = extractThumbnailBase64(context, notification, extras)
 
-        val item = CapturedNotification(
-            notifId = sbn.key,
-            appName = appName,
-            packageName = pkg,
-            title = title,
-            body = body,
-            thumbnailB64 = thumbB64,
-            canReply = replyHandle != null,
-            dismissed = false,
-            timestampMs = sbn.postTime,
-        )
-
-        _notifications.value = (listOf(item) + _notifications.value.filterNot { it.notifId == item.notifId })
-            .take(MAX_ARCHIVE_SIZE)
-
-        bridge.sendJson(FeatureModuleIds.M12_SMART_NOTIFICATIONS, "notification_event") {
-            put("notif_id", item.notifId)
-            put("app_name", item.appName)
-            put("package_name", item.packageName)
-            put("title", item.title)
-            put("body", item.body)
-            put("thumbnail_b64", item.thumbnailB64 ?: JSONObject.NULL)
-            put("dismissed", false)
-        }
-
-        // M13 automatic local 2FA/OTP detection
-        if (_autoOtpCapture.value) {
-            OtpExtractor.extractAndDispatch(
-                bridge = bridge,
+            val item = CapturedNotification(
+                notifId = sbn.key,
+                appName = appName,
+                packageName = pkg,
                 title = title,
                 body = body,
-                sourcePackage = pkg,
-                appName = appName,
+                thumbnailB64 = thumbB64,
+                canReply = replyHandle != null,
+                dismissed = false,
+                timestampMs = sbn.postTime,
             )
+
+            _notifications.value = (listOf(item) + _notifications.value.filterNot { it.notifId == item.notifId })
+                .take(MAX_ARCHIVE_SIZE)
+
+            runCatching {
+                bridge.sendJson(FeatureModuleIds.M12_SMART_NOTIFICATIONS, "notification_event") {
+                    put("notif_id", item.notifId)
+                    put("app_name", item.appName)
+                    put("package_name", item.packageName)
+                    put("title", item.title)
+                    put("body", item.body)
+                    put("thumbnail_b64", item.thumbnailB64 ?: JSONObject.NULL)
+                    put("dismissed", false)
+                }
+            }
+
+            // Automatic local 2FA/OTP detection
+            if (_autoOtpCapture.value) {
+                OtpExtractor.extractAndDispatch(
+                    bridge = bridge,
+                    title = title,
+                    body = body,
+                    sourcePackage = pkg,
+                    appName = appName,
+                )
+            }
         }
     }
 
@@ -148,26 +151,28 @@ object RoasdNotificationBridge {
      * Called from `:app`'s `NotificationListenerService.onNotificationRemoved`.
      */
     fun onNotificationRemoved(sbn: StatusBarNotification, bridge: FeatureBridge) {
-        val key = sbn.key
-        replyHandles.remove(key)
-        val existing = _notifications.value.firstOrNull { it.notifId == key }
-        _notifications.value = _notifications.value.map {
-            if (it.notifId == key) it.copy(dismissed = true) else it
-        }
+        runCatching {
+            val key = sbn.key ?: return
+            replyHandles.remove(key)
+            val existing = _notifications.value.firstOrNull { it.notifId == key }
+            _notifications.value = _notifications.value.map {
+                if (it.notifId == key) it.copy(dismissed = true) else it
+            }
 
-        bridge.sendJson(FeatureModuleIds.M12_SMART_NOTIFICATIONS, "notification_event") {
-            put("notif_id", key)
-            put("app_name", existing?.appName ?: sbn.packageName)
-            put("package_name", sbn.packageName)
-            put("title", existing?.title.orEmpty())
-            put("body", existing?.body.orEmpty())
-            put("thumbnail_b64", JSONObject.NULL)
-            put("dismissed", true)
+            bridge.sendJson(FeatureModuleIds.M12_SMART_NOTIFICATIONS, "notification_event") {
+                put("notif_id", key)
+                put("app_name", existing?.appName ?: sbn.packageName.orEmpty())
+                put("package_name", sbn.packageName.orEmpty())
+                put("title", existing?.title.orEmpty())
+                put("body", existing?.body.orEmpty())
+                put("thumbnail_b64", JSONObject.NULL)
+                put("dismissed", true)
+            }
         }
     }
 
     /**
-     * Executes an inline reply initiated either from Fedora (`notification_reply`) or the mobile UI.
+     * Executes an inline reply initiated either from desktop (`notification_reply`) or the mobile UI.
      */
     fun sendInlineReply(
         context: Context,
@@ -193,30 +198,37 @@ object RoasdNotificationBridge {
             false
         }
 
-        bridge?.sendJson(FeatureModuleIds.M12_SMART_NOTIFICATIONS, "notification_reply") {
-            put("notif_id", notifId)
-            put("reply_text", trimmed)
+        runCatching {
+            bridge?.sendJson(FeatureModuleIds.M12_SMART_NOTIFICATIONS, "notification_reply") {
+                put("notif_id", notifId)
+                put("reply_text", trimmed)
+            }
         }
         return deliveredLocally
     }
 
     /**
-     * Reads the current Android Do Not Disturb (Interruption Filter) state.
+     * Reads the current Android Do Not Disturb (Interruption Filter) state safely.
      */
     fun refreshDndState(context: Context): Boolean {
-        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val active = nm.currentInterruptionFilter != NotificationManager.INTERRUPTION_FILTER_ALL
+        val active = runCatching {
+            val nm = context.applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                ?: return@runCatching false
+            nm.currentInterruptionFilter != NotificationManager.INTERRUPTION_FILTER_ALL
+        }.getOrDefault(false)
         _dndEnabled.value = active
         return active
     }
 
-    fun hasDndPolicyAccess(context: Context): Boolean {
-        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        return nm.isNotificationPolicyAccessGranted
-    }
+    fun hasDndPolicyAccess(context: Context): Boolean = runCatching {
+        val nm = context.applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            ?: return@runCatching false
+        nm.isNotificationPolicyAccessGranted
+    }.getOrDefault(false)
 
     /**
-     * Sets Android DND state via `NotificationManager.setInterruptionFilter` and syncs to Fedora.
+     * Sets Android DND state via `NotificationManager.setInterruptionFilter` only when
+     * `isNotificationPolicyAccessGranted` is true, and syncs to desktop.
      */
     fun setDndEnabled(
         context: Context,
@@ -225,52 +237,75 @@ object RoasdNotificationBridge {
         untilUnixMs: Long? = null,
         notifyFedora: Boolean = true,
     ): Boolean {
-        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        if (!nm.isNotificationPolicyAccessGranted) {
+        val nm = runCatching {
+            context.applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        }.getOrNull() ?: return false
+
+        val hasAccess = runCatching { nm.isNotificationPolicyAccessGranted }.getOrDefault(false)
+        if (!hasAccess) {
             return false
         }
+
         val filter = if (enabled) {
             NotificationManager.INTERRUPTION_FILTER_PRIORITY
         } else {
             NotificationManager.INTERRUPTION_FILTER_ALL
         }
-        nm.setInterruptionFilter(filter)
+
+        val applied = try {
+            nm.setInterruptionFilter(filter)
+            true
+        } catch (_: SecurityException) {
+            false
+        } catch (_: Throwable) {
+            false
+        }
+
+        if (!applied) return false
+
         _dndEnabled.value = enabled
 
         if (notifyFedora && bridge != null) {
-            bridge.sendJson(FeatureModuleIds.M12_SMART_NOTIFICATIONS, "dnd_state") {
-                put("enabled", enabled)
-                put("until_unix_ms", untilUnixMs ?: JSONObject.NULL)
+            runCatching {
+                bridge.sendJson(FeatureModuleIds.M12_SMART_NOTIFICATIONS, "dnd_state") {
+                    put("enabled", enabled)
+                    put("until_unix_ms", untilUnixMs ?: JSONObject.NULL)
+                }
             }
         }
         return true
     }
 
     /**
-     * Handles incoming `dnd_state` and `notification_reply` envelopes from Fedora.
+     * Handles incoming `dnd_state` and `notification_reply` envelopes from desktop.
      */
     fun handleIncomingEnvelope(context: Context, type: String, data: JSONObject) {
-        when (type) {
-            "dnd_state" -> {
-                val enabled = data.optBoolean("enabled", false)
-                setDndEnabled(
-                    context = context,
-                    enabled = enabled,
-                    untilUnixMs = data.optLongOrNull("until_unix_ms"),
-                    notifyFedora = false,
-                )
-            }
-            "notification_reply" -> {
-                val notifId = data.optString("notif_id")
-                val replyText = data.optString("reply_text")
-                if (notifId.isNotBlank() && replyText.isNotBlank()) {
-                    sendInlineReply(context, notifId, replyText, bridge = null)
+        runCatching {
+            when (type) {
+                "dnd_state" -> {
+                    val enabled = data.optBoolean("enabled", false)
+                    setDndEnabled(
+                        context = context,
+                        enabled = enabled,
+                        untilUnixMs = data.optLongOrNull("until_unix_ms"),
+                        notifyFedora = false,
+                    )
                 }
+                "notification_reply" -> {
+                    val notifId = data.optString("notif_id")
+                    val replyText = data.optString("reply_text")
+                    if (notifId.isNotBlank() && replyText.isNotBlank()) {
+                        sendInlineReply(context, notifId, replyText, bridge = null)
+                    }
+                    Unit
+                }
+                else -> Unit
             }
+            Unit
         }
     }
 
-    private fun extractReplyAction(notification: Notification): ReplyActionHandle? {
+    private fun extractReplyAction(notification: Notification): ReplyActionHandle? = runCatching {
         val actions = notification.actions ?: return null
         for (action in actions) {
             val inputs = action.remoteInputs ?: continue
@@ -278,15 +313,15 @@ object RoasdNotificationBridge {
             val intent = action.actionIntent ?: continue
             return ReplyActionHandle(intent, firstInput)
         }
-        return null
-    }
+        null
+    }.getOrNull()
 
     @Suppress("DEPRECATION")
     private fun extractThumbnailBase64(
         context: Context,
         notification: Notification,
         extras: Bundle,
-    ): String? {
+    ): String? = runCatching {
         val rawBitmap: Bitmap? = runCatching {
             val picture: Bitmap? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 extras.getParcelable(Notification.EXTRA_PICTURE, Bitmap::class.java)
@@ -296,7 +331,9 @@ object RoasdNotificationBridge {
             picture ?: iconToBitmap(context, notification.getLargeIcon())
         }.getOrNull()
 
-        if (rawBitmap == null) return null
+        if (rawBitmap == null || rawBitmap.isRecycled || rawBitmap.width <= 0 || rawBitmap.height <= 0) {
+            return null
+        }
 
         val maxSide = 160
         val scale = minOf(maxSide.toFloat() / rawBitmap.width, maxSide.toFloat() / rawBitmap.height, 1f)
@@ -312,13 +349,13 @@ object RoasdNotificationBridge {
         }
 
         val out = ByteArrayOutputStream()
-        scaled.compress(Bitmap.CompressFormat.JPEG, 72, out)
-        return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
-    }
+        if (!scaled.compress(Bitmap.CompressFormat.JPEG, 72, out)) return null
+        Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+    }.getOrNull()
 
-    private fun iconToBitmap(context: Context, icon: Icon?): Bitmap? {
+    private fun iconToBitmap(context: Context, icon: Icon?): Bitmap? = runCatching {
         val drawable = icon?.loadDrawable(context) ?: return null
-        if (drawable is BitmapDrawable && drawable.bitmap != null) {
+        if (drawable is BitmapDrawable && drawable.bitmap != null && !drawable.bitmap.isRecycled) {
             return drawable.bitmap
         }
         val w = drawable.intrinsicWidth.coerceIn(1, 160)
@@ -327,6 +364,6 @@ object RoasdNotificationBridge {
         val canvas = Canvas(bmp)
         drawable.setBounds(0, 0, w, h)
         drawable.draw(canvas)
-        return bmp
-    }
+        bmp
+    }.getOrNull()
 }

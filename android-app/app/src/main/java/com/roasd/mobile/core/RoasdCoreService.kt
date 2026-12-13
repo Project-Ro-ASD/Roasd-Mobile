@@ -1,5 +1,6 @@
 package com.roasd.mobile.core
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,6 +8,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.BatteryManager
@@ -15,6 +17,7 @@ import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
 import com.roasd.mobile.MainActivity
@@ -25,15 +28,18 @@ import com.roasd.mobile.modules.M03DropZoneSync
 import com.roasd.mobile.modules.M04SafWebDavServer
 import com.roasd.mobile.modules.M05SmartClipboard
 import com.roasd.mobile.modules.M20QrPairingDiagnostics
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
- * Neutral event contract forwarded to `:feature-modules` (M06..M19) without circular dependencies.
+ * Neutral event contract forwarded to `:feature-modules` without circular dependencies.
  */
 data class IncomingFeatureEvent(
     val id: String,
@@ -42,6 +48,12 @@ data class IncomingFeatureEvent(
     val jsonData: String,
     val sourceDevice: String,
     val receivedAtMs: Long = System.currentTimeMillis()
+)
+
+data class LocalBatterySnapshot(
+    val percent: Int = -1,
+    val charging: Boolean = false,
+    val temperatureC: Double = 0.0
 )
 
 object RoasdServiceRegistry {
@@ -60,9 +72,9 @@ object RoasdServiceRegistry {
 }
 
 /**
- * Core Android Foreground Service hosting M01 Multi-Transport failover,
- * Category A modules (M02..M05), M20 Security/Pairing Diagnostics,
- * and the event router for all 20 modules (M01..M20).
+ * Core Android Foreground Service hosting transport failover,
+ * file transfer, folder sync, file access, clipboard, pairing,
+ * and the event router for all companion features.
  */
 class RoasdCoreService : LifecycleService() {
     companion object {
@@ -72,10 +84,15 @@ class RoasdCoreService : LifecycleService() {
 
         fun start(context: Context) {
             val intent = Intent(context, RoasdCoreService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            }.onFailure {
+                // Fallback if background FGS launch restriction occurs on Android 14-17
+                runCatching { context.startService(intent) }
             }
         }
     }
@@ -112,6 +129,9 @@ class RoasdCoreService : LifecycleService() {
 
     private val _moduleStatuses = MutableStateFlow(defaultModuleStatuses())
     val moduleStatuses: StateFlow<List<ModuleStatusSnapshot>> = _moduleStatuses.asStateFlow()
+
+    private val _localBattery = MutableStateFlow(LocalBatterySnapshot())
+    val localBattery: StateFlow<LocalBatterySnapshot> = _localBattery.asStateFlow()
 
     override fun onCreate() {
         super.onCreate()
@@ -161,13 +181,13 @@ class RoasdCoreService : LifecycleService() {
         )
 
         createNotificationChannel()
-        promoteToForeground("Fedora bağlantısı hazırlanıyor...")
+        promoteToForeground("Bağlantı hazırlanıyor...")
 
-        transportManager.start()
-        lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            dropZoneModule.start()
+        runCatching { transportManager.start() }
+        lifecycleScope.launch(Dispatchers.IO) {
+            runCatching { dropZoneModule.start() }
         }
-        clipboardModule.start()
+        runCatching { clipboardModule.start() }
 
         observeModuleHealth()
         startBatteryTelemetryLoop()
@@ -175,22 +195,38 @@ class RoasdCoreService : LifecycleService() {
     }
 
     private fun startBatteryTelemetryLoop() {
-        lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            while (true) {
-                if (transportManager.status.value.connected) {
-                    runCatching {
-                        val bm = getSystemService(BatteryManager::class.java)
-                        val sticky = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-                        val level = sticky?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
-                        val scale = sticky?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
-                        val percent = if (level >= 0 && scale > 0) (level * 100 / scale).coerceIn(0, 100) else 0
-                        val statusInt = sticky?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
-                        val charging = statusInt == BatteryManager.BATTERY_STATUS_CHARGING ||
-                            statusInt == BatteryManager.BATTERY_STATUS_FULL
-                        val tempTenths = sticky?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 300) ?: 300
-                        val voltageMv = sticky?.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 3900) ?: 3900
-                        val rawCurrentUa = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) ?: 0
-                        val currentMa = if (kotlin.math.abs(rawCurrentUa) > 10_000) rawCurrentUa / 1000 else rawCurrentUa
+        lifecycleScope.launch(Dispatchers.IO) {
+            while (isActive) {
+                runCatching {
+                    val bm = getSystemService(BatteryManager::class.java)
+                    val sticky = ContextCompat.registerReceiver(
+                        this@RoasdCoreService,
+                        null,
+                        IntentFilter(Intent.ACTION_BATTERY_CHANGED),
+                        ContextCompat.RECEIVER_NOT_EXPORTED
+                    )
+                    val level = sticky?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+                    val scale = sticky?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+                    val percent = if (level >= 0 && scale > 0) (level * 100 / scale).coerceIn(0, 100) else -1
+                    val statusInt = sticky?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+                    val charging = statusInt == BatteryManager.BATTERY_STATUS_CHARGING ||
+                        statusInt == BatteryManager.BATTERY_STATUS_FULL
+                    val tempTenths = sticky?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 300) ?: 300
+                    val voltageMv = sticky?.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 3900) ?: 3900
+                    val rawCurrentUa = runCatching {
+                        bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) ?: 0
+                    }.getOrDefault(0)
+                    val currentMa = if (kotlin.math.abs(rawCurrentUa) > 10_000) rawCurrentUa / 1000 else rawCurrentUa
+
+                    if (percent >= 0) {
+                        _localBattery.value = LocalBatterySnapshot(
+                            percent = percent,
+                            charging = charging,
+                            temperatureC = tempTenths / 10.0
+                        )
+                    }
+
+                    if (transportManager.status.value.connected && percent >= 0) {
                         val payloadJson = org.json.JSONObject().apply {
                             put("device_role", "phone")
                             put("percent", percent)
@@ -203,7 +239,7 @@ class RoasdCoreService : LifecycleService() {
                         dispatchExternalPayload("m15_battery_thermal", "battery_telemetry", payloadJson)
                     }
                 }
-                kotlinx.coroutines.delay(15_000L)
+                delay(15_000L)
             }
         }
     }
@@ -211,7 +247,7 @@ class RoasdCoreService : LifecycleService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
         if (intent?.action == ACTION_STOP) {
-            stopSelf()
+            runCatching { stopSelf() }
             return START_NOT_STICKY
         }
         return START_STICKY
@@ -224,94 +260,103 @@ class RoasdCoreService : LifecycleService() {
 
     override fun onDestroy() {
         RoasdServiceRegistry.detach(this)
-        clipboardModule.stop()
-        webDavModule.stop()
-        dropZoneModule.stop()
-        transportManager.stop()
+        if (::clipboardModule.isInitialized) runCatching { clipboardModule.stop() }
+        if (::webDavModule.isInitialized) runCatching { webDavModule.stop() }
+        if (::dropZoneModule.isInitialized) runCatching { dropZoneModule.stop() }
+        if (::transportManager.isInitialized) runCatching { transportManager.stop() }
         super.onDestroy()
     }
 
     /**
-     * Bridge hook used by `:feature-modules` (M06..M19) to send JSON payloads over the active transport.
+     * Bridge hook used by `:feature-modules` to send JSON payloads over the active transport.
      */
     fun dispatchExternalPayload(moduleIdWire: String, payloadType: String, jsonData: String) {
-        val moduleId = ModuleId.fromWireName(moduleIdWire) ?: return
-        val envelope = Envelope.create(
-            module = moduleId,
-            sourceDevice = identity.deviceId,
-            payload = Payload.fromRawJson(payloadType, jsonData)
-        )
-        lifecycleScope.launch {
-            transportManager.sendEnvelope(envelope)
+        runCatching {
+            val moduleId = ModuleId.fromWireName(moduleIdWire) ?: return
+            val envelope = Envelope.create(
+                module = moduleId,
+                sourceDevice = identity.deviceId,
+                payload = Payload.fromRawJson(payloadType, jsonData)
+            )
+            lifecycleScope.launch {
+                runCatching { transportManager.sendEnvelope(envelope) }
+            }
         }
     }
 
     fun sendNotificationEvent(event: NotificationEventData) {
-        val envelope = Envelope.create(
-            module = ModuleId.M12SmartNotifications,
-            sourceDevice = identity.deviceId,
-            payload = Payload.of(PayloadTypes.NOTIFICATION_EVENT, event)
-        )
-        lifecycleScope.launch {
-            transportManager.sendEnvelope(envelope)
+        runCatching {
+            val envelope = Envelope.create(
+                module = ModuleId.M12SmartNotifications,
+                sourceDevice = identity.deviceId,
+                payload = Payload.of(PayloadTypes.NOTIFICATION_EVENT, event)
+            )
+            lifecycleScope.launch {
+                runCatching { transportManager.sendEnvelope(envelope) }
+            }
         }
     }
 
     fun requestFailover(preferred: TransportKind? = null) {
         lifecycleScope.launch {
-            if (preferred != null) {
-                transportManager.requestTransportSwitch(preferred, "manual_user_switch")
-            } else {
-                transportManager.attemptFailover()
+            runCatching {
+                if (preferred != null) {
+                    transportManager.requestTransportSwitch(preferred, "manual_user_switch")
+                } else {
+                    transportManager.attemptFailover()
+                }
             }
         }
     }
 
     fun connectToHost(host: String, port: Int = RoasdPorts.CONTROL_TLS_TCP) {
         lifecycleScope.launch {
-            transportManager.connectTcp(host, port)
+            runCatching { transportManager.connectTcp(host, port) }
         }
     }
 
     fun runPingProbe() {
         lifecycleScope.launch {
-            transportManager.sendPingNow()
+            runCatching { transportManager.sendPingNow() }
         }
     }
 
     fun sendFileUri(uri: Uri) {
-        transferModule.sendUri(uri)
+        runCatching { transferModule.sendUri(uri) }
     }
 
     fun setWebDavSafTree(uri: Uri) {
-        webDavModule.setSafTreeUri(uri)
+        runCatching { webDavModule.setSafTreeUri(uri) }
     }
 
     fun toggleWebDavServer(enable: Boolean) {
-        if (enable) webDavModule.start() else webDavModule.stop()
+        runCatching {
+            if (enable) webDavModule.start() else webDavModule.stop()
+        }
     }
 
     private suspend fun routeIncomingEnvelope(envelope: Envelope) {
-        when (envelope.module) {
-            ModuleId.M01MultiTransport -> transportManager.handleIncomingControl(envelope)
-            ModuleId.M02ResumableTransfer -> transferModule.handleEnvelope(envelope)
-            ModuleId.M03DropZoneSync -> dropZoneModule.handleEnvelope(envelope)
-            ModuleId.M04LiveFilesystem -> {
-                if (envelope.payload.type == PayloadTypes.FILESYSTEM_MOUNT_INFO) {
-                    webDavModule.announceMountInfo()
+        runCatching {
+            when (envelope.module) {
+                ModuleId.M01MultiTransport -> transportManager.handleIncomingControl(envelope)
+                ModuleId.M02ResumableTransfer -> transferModule.handleEnvelope(envelope)
+                ModuleId.M03DropZoneSync -> dropZoneModule.handleEnvelope(envelope)
+                ModuleId.M04LiveFilesystem -> {
+                    if (envelope.payload.type == PayloadTypes.FILESYSTEM_MOUNT_INFO) {
+                        webDavModule.announceMountInfo()
+                    }
                 }
-            }
-            ModuleId.M05SmartClipboard -> clipboardModule.handleEnvelope(envelope)
-            ModuleId.M20SecurityDiagnostics -> pairingDiagnostics.handleEnvelope(envelope)
-            else -> {
-                // Forward M06..M19 events to feature-modules bridge
-                _incomingFeatureEvent.value = IncomingFeatureEvent(
-                    id = envelope.id,
-                    moduleId = envelope.module.wireName,
-                    type = envelope.payload.type,
-                    jsonData = envelope.payload.data.toString(),
-                    sourceDevice = envelope.sourceDevice
-                )
+                ModuleId.M05SmartClipboard -> clipboardModule.handleEnvelope(envelope)
+                ModuleId.M20SecurityDiagnostics -> pairingDiagnostics.handleEnvelope(envelope)
+                else -> {
+                    _incomingFeatureEvent.value = IncomingFeatureEvent(
+                        id = envelope.id,
+                        moduleId = envelope.module.wireName,
+                        type = envelope.payload.type,
+                        jsonData = envelope.payload.data.toString(),
+                        sourceDevice = envelope.sourceDevice
+                    )
+                }
             }
         }
     }
@@ -323,7 +368,7 @@ class RoasdCoreService : LifecycleService() {
                 updateModuleStatus(
                     ModuleId.M01MultiTransport,
                     state,
-                    if (st.connected) "${st.activeTransport.label} · ${"%.1f".format(st.rttMs)} ms" else st.statusMessage
+                    if (st.connected) "${st.activeTransport.label} ile bağlı" else st.statusMessage
                 )
                 pairingDiagnostics.updateLocalDiagnostics(
                     activeTransport = st.activeTransport,
@@ -332,8 +377,12 @@ class RoasdCoreService : LifecycleService() {
                     connected = st.connected
                 )
                 updateNotification(
-                    if (st.connected) "${st.activeTransport.label} bağlı (${"%.1f".format(st.rttMs)} ms)"
-                    else st.statusMessage
+                    if (st.connected) {
+                        val name = st.peerDevice?.name ?: "Bilgisayar"
+                        "$name bağlı · ${st.activeTransport.label}"
+                    } else {
+                        "Bağlantı bekleniyor"
+                    }
                 )
             }
         }
@@ -344,7 +393,7 @@ class RoasdCoreService : LifecycleService() {
                 updateModuleStatus(
                     ModuleId.M02ResumableTransfer,
                     if (activeCount > 0) ModuleState.Active else ModuleState.Ready,
-                    if (activeCount > 0) "$activeCount aktif aktarım" else "${list.size} kayıtlı aktarım"
+                    if (activeCount > 0) "$activeCount aktif aktarım" else "Hazır"
                 )
             }
         }
@@ -355,7 +404,7 @@ class RoasdCoreService : LifecycleService() {
                 updateModuleStatus(
                     ModuleId.M03DropZoneSync,
                     if (zones.isNotEmpty()) ModuleState.Active else ModuleState.Ready,
-                    "${zones.size} klasör izleniyor · $totalFiles dosya"
+                    "${zones.size} klasör · $totalFiles dosya"
                 )
             }
         }
@@ -365,7 +414,7 @@ class RoasdCoreService : LifecycleService() {
                 updateModuleStatus(
                     ModuleId.M04LiveFilesystem,
                     if (wd.running) ModuleState.Active else ModuleState.Ready,
-                    if (wd.running) "WebDAV :${wd.port} açık (${wd.rootLabel})" else "Kapalı"
+                    if (wd.running) "Açık (${wd.rootLabel})" else "Kapalı"
                 )
             }
         }
@@ -375,7 +424,7 @@ class RoasdCoreService : LifecycleService() {
                 updateModuleStatus(
                     ModuleId.M05SmartClipboard,
                     ModuleState.Active,
-                    "${items.size}/20 geçmiş · Gizlilik filtresi aktif"
+                    "${items.size} öğe · Gizlilik koruması açık"
                 )
             }
         }
@@ -385,7 +434,7 @@ class RoasdCoreService : LifecycleService() {
                 updateModuleStatus(
                     ModuleId.M20SecurityDiagnostics,
                     if (pd.trustedPeers.isNotEmpty()) ModuleState.Active else ModuleState.Ready,
-                    "${pd.trustedPeers.size} güvenilir cihaz · ${identity.fingerprint.take(11)}..."
+                    "${pd.trustedPeers.size} güvenilir cihaz"
                 )
             }
         }
@@ -403,24 +452,26 @@ class RoasdCoreService : LifecycleService() {
         ModuleId.entries.map { module ->
             ModuleStatusSnapshot(
                 id = module,
-                state = if (module.number in 1..5 || module.number == 20) ModuleState.Ready else ModuleState.Ready,
+                state = ModuleState.Ready,
                 enabled = true,
-                summary = if (module.number in 6..19) "Modül kancası hazır (:feature-modules)" else "Başlatılıyor"
+                summary = "Hazır"
             )
         }
 
     private fun createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                getString(R.string.core_service_channel_name),
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = getString(R.string.core_service_channel_desc)
-                setShowBadge(false)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val channel = NotificationChannel(
+                    CHANNEL_ID,
+                    getString(R.string.core_service_channel_name),
+                    NotificationManager.IMPORTANCE_LOW
+                ).apply {
+                    description = getString(R.string.core_service_channel_desc)
+                    setShowBadge(false)
+                }
+                val nm = getSystemService(NotificationManager::class.java)
+                nm?.createNotificationChannel(channel)
             }
-            val nm = getSystemService(NotificationManager::class.java)
-            nm?.createNotificationChannel(channel)
         }
     }
 
@@ -434,7 +485,7 @@ class RoasdCoreService : LifecycleService() {
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
-            .setContentTitle("Roasd-Mobile")
+            .setContentTitle(getString(R.string.app_name))
             .setContentText(statusText)
             .setOngoing(true)
             .setContentIntent(pendingOpen)
@@ -442,17 +493,46 @@ class RoasdCoreService : LifecycleService() {
     }
 
     private fun promoteToForeground(statusText: String) {
-        val notification = buildNotification(statusText)
-        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+        val notification = runCatching { buildNotification(statusText) }.getOrNull() ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val hasBtPermission = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+                ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) ==
+                PackageManager.PERMISSION_GRANTED
+            val primaryType = if (hasBtPermission) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            }
+            runCatching {
+                ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, primaryType)
+            }.onFailure {
+                // Safe fallback to DATA_SYNC only (requires no runtime permission)
+                runCatching {
+                    ServiceCompat.startForeground(
+                        this,
+                        NOTIFICATION_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                    )
+                }
+            }
         } else {
-            0
+            runCatching {
+                ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, 0)
+            }
         }
-        ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, type)
     }
 
     private fun updateNotification(statusText: String) {
-        val nm = getSystemService(NotificationManager::class.java)
-        nm?.notify(NOTIFICATION_ID, buildNotification(statusText))
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                return
+            }
+            val nm = getSystemService(NotificationManager::class.java)
+            nm?.notify(NOTIFICATION_ID, buildNotification(statusText))
+        }
     }
 }

@@ -24,6 +24,7 @@ use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 use crate::m06_screen_mirror::command_in_path;
+use crate::{run_cmd_output_timeout, run_cmd_status_timeout};
 
 /// Audio bridge direction matching `Payload::AudioBridgeControl::direction`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,12 +184,10 @@ impl AudioBridgeModule {
     }
 
     async fn load_pactl_module(args: &[String]) -> Option<u32> {
-        let output = Command::new("pactl")
-            .arg("load-module")
-            .args(args)
-            .output()
-            .await
-            .ok()?;
+        let mut full_args = Vec::with_capacity(args.len() + 1);
+        full_args.push("load-module".to_string());
+        full_args.extend_from_slice(args);
+        let output = run_cmd_output_timeout("pactl", &full_args, 3000).await?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             warn!(?args, stderr = %stderr.trim(), "M08 pactl load-module failed");
@@ -205,10 +204,8 @@ impl AudioBridgeModule {
             return;
         }
         for &id in module_ids.iter().rev() {
-            let _ = Command::new("pactl")
-                .args(["unload-module", &id.to_string()])
-                .output()
-                .await;
+            let id_str = id.to_string();
+            let _ = run_cmd_status_timeout("pactl", ["unload-module", &id_str], 2500).await;
         }
     }
 
@@ -262,15 +259,19 @@ impl AudioBridgeModule {
             }
             if let Some(h) = rt.rx_task.take() {
                 h.abort();
+                let _ = h.await;
             }
             if let Some(h) = rt.tx_task.take() {
                 h.abort();
+                let _ = h.await;
             }
             if let Some(mut c) = rt.pw_play_child.take() {
                 let _ = c.kill().await;
+                let _ = c.wait().await;
             }
             if let Some(mut c) = rt.pw_record_child.take() {
                 let _ = c.kill().await;
+                let _ = c.wait().await;
             }
             std::mem::take(&mut rt.loaded_modules)
         };
@@ -281,6 +282,7 @@ impl AudioBridgeModule {
 
         let mut st = self.state.write().await;
         st.metrics.loaded_pulse_modules.clear();
+        st.metrics.active_peer = None;
         if st.lifecycle == ModuleState::Active || st.lifecycle == ModuleState::Degraded {
             st.lifecycle = ModuleState::Ready;
         }
@@ -599,27 +601,20 @@ impl RoasdModule for AudioBridgeModule {
 
     async fn status(&self) -> ModuleStatus {
         let st = self.state.read().await;
+        let dir_label = match st.config.direction {
+            AudioDirection::PhoneToPcMic => "Telefon mikrofonu",
+            AudioDirection::PcToPhoneSpeaker => "Telefon hoparlörü",
+            AudioDirection::Duplex => "Çift yönlü ses",
+        };
         let summary = match st.lifecycle {
-            ModuleState::Active => format!(
-                "Audio bridge {} ({} Hz, {} ch) on UDP:{}",
-                st.config.direction.as_str(),
-                st.config.sample_rate,
-                st.config.channels,
-                st.config.udp_port
-            ),
-            ModuleState::Degraded => format!(
-                "UDP:{} active (PipeWire CLI unavailable)",
-                st.config.udp_port
-            ),
-            ModuleState::Ready => format!(
-                "Ready (UDP:{}, pw-play={}, pw-record={})",
-                st.config.udp_port, st.tools.pw_play, st.tools.pw_record
-            ),
-            ModuleState::Inactive => "Inactive".to_string(),
+            ModuleState::Active => format!("{dir_label} etkin"),
+            ModuleState::Degraded => "Ses köprüsü kısıtlı modda".to_string(),
+            ModuleState::Ready => "Ses köprüsü hazır".to_string(),
+            ModuleState::Inactive => "Kapalı".to_string(),
             ModuleState::Error => st
                 .last_error
                 .clone()
-                .unwrap_or_else(|| "Audio bridge error".to_string()),
+                .unwrap_or_else(|| "Ses köprüsü hatası".to_string()),
         };
 
         ModuleStatus {

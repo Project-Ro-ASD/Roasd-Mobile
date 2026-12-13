@@ -208,9 +208,11 @@ impl VirtualWebcamModule {
         }
         if let Some(handle) = rt.receiver_task.take() {
             handle.abort();
+            let _ = handle.await;
         }
         if let Some(mut child) = rt.ffmpeg_child.take() {
             let _ = child.kill().await;
+            let _ = child.wait().await;
         }
 
         let mut st = self.state.write().await;
@@ -493,34 +495,27 @@ impl RoasdModule for VirtualWebcamModule {
 
     async fn status(&self) -> ModuleStatus {
         let st = self.state.read().await;
+        let lens_label = match st.config.lens {
+            WebcamLens::BackWide => "Arka geniş",
+            WebcamLens::BackUltrawide => "Ultra geniş",
+            WebcamLens::Front => "Ön kamera",
+        };
         let summary = match st.lifecycle {
             ModuleState::Active => format!(
-                "Streaming {} {}x{}@{}fps -> {} (torch={})",
-                st.config.lens.as_str(),
-                st.config.width,
-                st.config.height,
-                st.config.fps,
-                st.config.device_path,
-                if st.config.torch_enabled { "on" } else { "off" }
+                "Yayın açık • {} ({}x{} {} fps)",
+                lens_label, st.config.width, st.config.height, st.config.fps
             ),
-            ModuleState::Degraded => format!(
-                "UDP:{} receiving (v4l2loopback not attached to {})",
-                st.config.udp_port, st.config.device_path
-            ),
-            ModuleState::Ready => format!(
-                "Ready ({}, v4l2loopback={})",
-                st.config.device_path,
-                if st.diagnostics.device_exists {
-                    "present"
-                } else {
-                    "missing"
-                }
-            ),
-            ModuleState::Inactive => "Inactive".to_string(),
+            ModuleState::Degraded => "Sanal kamera sürücüsü hazır değil".to_string(),
+            ModuleState::Ready => if st.diagnostics.device_exists {
+                "Telefon kamerası hazır".to_string()
+            } else {
+                "Sanal kamera sürücüsü bekleniyor".to_string()
+            },
+            ModuleState::Inactive => "Kapalı".to_string(),
             ModuleState::Error => st
                 .last_error
                 .clone()
-                .unwrap_or_else(|| "Webcam error".to_string()),
+                .unwrap_or_else(|| "Kamera hatası".to_string()),
         };
 
         ModuleStatus {

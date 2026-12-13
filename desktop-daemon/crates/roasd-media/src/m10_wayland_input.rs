@@ -14,11 +14,11 @@ use roasd_proto::{
     ProtoResult, RoasdModule,
 };
 use serde::{Deserialize, Serialize};
-use tokio::process::Command;
 use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 
 use crate::m06_screen_mirror::command_in_path;
+use crate::run_cmd_output_timeout;
 
 /// Mouse buttons supported by Wayland pointer backends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,10 +134,15 @@ impl CompositeWaylandBackend {
     }
 
     async fn run_cmd(bin: &str, args: &[String]) -> ProtoResult<()> {
-        let output = Command::new(bin).args(args).output().await?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            debug!(bin, ?args, stderr = %stderr.trim(), "Wayland input backend command non-zero");
+        match run_cmd_output_timeout(bin, args, 1500).await {
+            Some(output) if !output.status.success() => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                debug!(bin, ?args, stderr = %stderr.trim(), "Wayland input backend command non-zero");
+            }
+            None => {
+                debug!(bin, ?args, "Wayland input backend command timed out or unavailable");
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -554,17 +559,17 @@ impl RoasdModule for WaylandInputModule {
         let st = self.state.read().await;
         let backend_kind = self.backend.kind();
         let summary = match st.lifecycle {
-            ModuleState::Active => format!(
-                "Wayland backend {:?} active (laser={})",
-                backend_kind,
-                if st.metrics.laser_active { "on" } else { "off" }
-            ),
-            ModuleState::Degraded => {
-                "No Wayland injector found (install ydotool/wtype); running dry-run".to_string()
+            ModuleState::Active => {
+                if st.metrics.laser_active {
+                    "Touchpad ve sunum işaretçisi etkin".to_string()
+                } else {
+                    "Touchpad ve klavye hazır".to_string()
+                }
             }
-            ModuleState::Ready => "Ready".to_string(),
-            ModuleState::Inactive => "Inactive".to_string(),
-            ModuleState::Error => "Input error".to_string(),
+            ModuleState::Degraded => "Giriş aracı kurulu değil".to_string(),
+            ModuleState::Ready => "Hazır".to_string(),
+            ModuleState::Inactive => "Kapalı".to_string(),
+            ModuleState::Error => "Giriş hatası".to_string(),
         };
 
         ModuleStatus {

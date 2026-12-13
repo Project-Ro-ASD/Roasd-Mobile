@@ -5,38 +5,40 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Slider
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.ui.Alignment
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.roasd.mobile.features.bridge.FeatureBridge
 import com.roasd.mobile.features.bridge.FeatureModuleIds
-import com.roasd.mobile.features.bridge.RoasdPorts
-import com.roasd.mobile.features.ui.FeatureCard
-import com.roasd.mobile.features.ui.ModuleHeaderBanner
+import com.roasd.mobile.features.ui.CleanActionButton
+import com.roasd.mobile.features.ui.CleanCard
+import com.roasd.mobile.features.ui.CleanChoiceRow
+import com.roasd.mobile.features.ui.CleanStatusPill
+import com.roasd.mobile.features.ui.CleanToggleRow
 
-@OptIn(ExperimentalLayoutApi::class)
+private data class CameraResolution(val label: String, val width: Int, val height: Int)
+
+private val CameraResolutions = listOf(
+    CameraResolution("480p", 640, 480),
+    CameraResolution("720p HD", 1280, 720),
+    CameraResolution("1080p FHD", 1920, 1080),
+)
+
 @Composable
 fun WebcamScreen(
     bridge: FeatureBridge,
@@ -46,145 +48,118 @@ fun WebcamScreen(
     val webcamService = remember(context, bridge) { VirtualWebcamService(context, bridge) }
     val state by webcamService.state.collectAsState()
     val incoming by bridge.incomingEvents.collectAsState()
+    var localError by remember { mutableStateOf<String?>(null) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
         if (granted) {
-            webcamService.startStreaming()
+            localError = null
+            runCatching { webcamService.startStreaming() }
+                .onFailure { localError = "Kamera başlatılamadı." }
+        } else {
+            localError = "Kamera izni gerekli."
         }
     }
 
     LaunchedEffect(incoming) {
         val env = incoming ?: return@LaunchedEffect
         if (env.moduleId == FeatureModuleIds.M07_VIRTUAL_WEBCAM && env.type == "webcam_control") {
-            webcamService.handleIncomingControl(env.dataAsJsonObject())
+            runCatching { webcamService.handleIncomingControl(env.dataAsJsonObject()) }
         }
     }
 
     DisposableEffect(webcamService) {
-        onDispose { webcamService.stopStreaming() }
+        onDispose { runCatching { webcamService.stopStreaming() } }
     }
+
+    val selectedResolution = CameraResolutions.firstOrNull {
+        it.width == state.config.width && it.height == state.config.height
+    } ?: CameraResolutions[1]
+
+    val displayError = localError ?: state.lastError
 
     Column(
         modifier = modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
             .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        ModuleHeaderBanner(
-            moduleCode = "M07 · VIRTUAL WEBCAM",
-            title = "S24 FE Sanal Webcam",
-            description = "Camera2 sensörlerini Fedora v4l2loopback (/dev/video10) aygıtına UDP ${RoasdPorts.WEBCAM_STREAM_UDP} üzerinden MJPEG olarak aktarır.",
-            statusLabel = if (state.isStreaming) "Yayında" else "Beklemede",
-            isActive = state.isStreaming,
-        )
-
-        FeatureCard(
-            title = "Kamera Yayını",
-            subtitle = state.statusMessage,
+        CleanCard(
+            title = "Telefon Kamerası",
+            subtitle = if (state.isStreaming) {
+                "Kamera bilgisayara canlı aktarılıyor"
+            } else {
+                "Telefonunuzu bilgisayar web kamerası olarak kullanın"
+            },
+            trailing = {
+                CleanStatusPill(
+                    label = if (state.isStreaming) "Yayında" else "Hazır",
+                    active = state.isStreaming,
+                )
+            },
         ) {
-            Button(
+            CleanActionButton(
+                label = if (state.isStreaming) "Durdur" else "Başlat",
+                isDestructive = state.isStreaming,
                 modifier = Modifier.fillMaxWidth(),
                 onClick = {
                     if (state.isStreaming) {
-                        webcamService.stopStreaming()
+                        runCatching { webcamService.stopStreaming() }
                     } else {
-                        permissionLauncher.launch(Manifest.permission.CAMERA)
+                        runCatching { permissionLauncher.launch(Manifest.permission.CAMERA) }
+                            .onFailure { localError = "Kamera izni istenemedi." }
                     }
                 },
-                colors = if (state.isStreaming) {
-                    ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
-                } else {
-                    ButtonDefaults.buttonColors()
-                },
-            ) {
-                Text(if (state.isStreaming) "Webcam Yayınını Durdur" else "Webcam Yayınını Başlat")
-            }
+            )
 
-            if (state.isStreaming) {
+            if (!displayError.isNullOrBlank()) {
                 Text(
-                    text = "Gönderilen Kare: ${state.framesSent}  •  Aktif Sensör ID: ${state.activeCameraId ?: "-"}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            state.lastError?.let { err ->
-                Text(
-                    text = "Hata: $err",
+                    text = displayError,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error,
                 )
             }
         }
 
-        FeatureCard(
-            title = "Lens ve Flaş Kontrolü",
-            subtitle = "Samsung Galaxy S24 FE çoklu lens seçici",
+        CleanCard(
+            title = "Lens ve Işık",
+            subtitle = "Görüntü açısını ve el fenerini ayarlayın",
         ) {
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                WebcamLens.entries.forEach { lens ->
-                    FilterChip(
-                        selected = state.config.lens == lens,
-                        onClick = { webcamService.switchLens(lens) },
-                        label = { Text(lens.label) },
-                    )
-                }
-            }
+            CleanChoiceRow(
+                options = WebcamLens.entries,
+                selected = state.config.lens,
+                labelOf = { lens ->
+                    when (lens) {
+                        WebcamLens.BACK_WIDE -> "Arka Geniş"
+                        WebcamLens.BACK_ULTRAWIDE -> "Ultra Geniş"
+                        WebcamLens.FRONT -> "Ön Kamera"
+                    }
+                },
+                onSelect = { lens -> runCatching { webcamService.switchLens(lens) } },
+            )
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column {
-                    Text("Flaş / Işık (Torch)", style = MaterialTheme.typography.bodyMedium)
-                    Text(
-                        "Düşük ışıklı toplantılarda dolgu ışığı sağlar",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Switch(
-                    checked = state.config.torchEnabled,
-                    onCheckedChange = { webcamService.toggleTorch(it) },
-                )
-            }
+            CleanToggleRow(
+                title = "Dolgu Işığı",
+                subtitle = "Düşük ışıkta arka flaşı açar",
+                checked = state.config.torchEnabled,
+                onCheckedChange = { enabled -> runCatching { webcamService.toggleTorch(enabled) } },
+            )
         }
 
-        FeatureCard(
-            title = "Çözünürlük ve Kalite",
-            subtitle = "UDP ${RoasdPorts.WEBCAM_STREAM_UDP} bant genişliği optimizasyonu",
+        CleanCard(
+            title = "Görüntü Kalitesi",
+            subtitle = "İhtiyacınıza göre çözünürlük seçin",
         ) {
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(
-                    Triple("720p HD", 1280, 720),
-                    Triple("1080p FHD", 1920, 1080),
-                    Triple("480p Düşük Gecikme", 640, 480),
-                ).forEach { (label, w, h) ->
-                    FilterChip(
-                        selected = state.config.width == w && state.config.height == h,
-                        onClick = { webcamService.updateConfig { it.copy(width = w, height = h) } },
-                        label = { Text(label) },
-                    )
-                }
-            }
-
-            Column {
-                Text(
-                    text = "MJPEG Kalitesi: %${state.config.jpegQuality}",
-                    style = MaterialTheme.typography.labelLarge,
-                )
-                Slider(
-                    value = state.config.jpegQuality.toFloat(),
-                    onValueChange = { q -> webcamService.updateConfig { it.copy(jpegQuality = q.toInt()) } },
-                    valueRange = 40f..95f,
-                )
-            }
+            CleanChoiceRow(
+                options = CameraResolutions,
+                selected = selectedResolution,
+                labelOf = { it.label },
+                onSelect = { res ->
+                    webcamService.updateConfig { it.copy(width = res.width, height = res.height) }
+                },
+            )
         }
     }
 }

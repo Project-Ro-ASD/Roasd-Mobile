@@ -7,7 +7,6 @@
 //!   the exact OTP code and automatically clears it if so.
 
 use std::collections::VecDeque;
-use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
@@ -19,11 +18,11 @@ use roasd_proto::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
 use tokio::sync::RwLock;
 use tokio::time::{sleep, Duration};
 use tracing::{debug, info, warn};
+
+use crate::{copy_text_to_clipboard, desktop_notify, read_clipboard_text, run_status_timeout};
 
 pub const DEFAULT_OTP_TTL_SECS: u32 = 60;
 pub const MIN_OTP_TTL_SECS: u32 = 5;
@@ -154,25 +153,21 @@ impl OtpCaptureModule {
         }
 
         // Notify desktop without leaking the plaintext OTP code in the banner.
-        let _ = Command::new("notify-send")
-            .args([
-                "--app-name",
-                "Roasd-Mobile",
-                "--urgency=normal",
-                "2FA / OTP Ready in Clipboard",
-                &format!(
-                    "{} verification code copied (auto-wipes in {}s)",
-                    if issuer.is_empty() { "2FA" } else { &issuer },
-                    ttl
-                ),
-            ])
-            .status()
-            .await;
+        desktop_notify(
+            "normal",
+            "Doğrulama kodu panoda",
+            &format!(
+                "{} kodu kopyalandı ({} sn sonra silinecek)",
+                if issuer.is_empty() || issuer == "Unknown" { "2FA" } else { &issuer },
+                ttl
+            ),
+        )
+        .await;
 
         let _ = ctx.event_tx.send(DaemonEvent::SystemAlert {
             severity: "info".into(),
-            title: "2FA OTP Captured".into(),
-            message: format!("OTP from {issuer} copied to clipboard (TTL {ttl}s)"),
+            title: "Doğrulama kodu kopyalandı".into(),
+            message: format!("{issuer} kodu panoda ({ttl} sn)"),
         });
 
         // Spawn strict TTL auto-wipe timer.
@@ -366,66 +361,15 @@ fn detect_issuer(text: &str) -> String {
 }
 
 async fn copy_to_clipboard(text: &str) -> std::io::Result<()> {
-    if let Ok(mut child) = Command::new("wl-copy")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(text.as_bytes()).await?;
-            stdin.shutdown().await?;
-        }
-        let status = child.wait().await?;
-        if status.success() {
-            return Ok(());
-        }
-    }
-
-    // Fallback to xclip when running under X11/XWayland without wl-clipboard
-    let mut child = Command::new("xclip")
-        .args(["-selection", "clipboard"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(text.as_bytes()).await?;
-        stdin.shutdown().await?;
-    }
-    let _ = child.wait().await?;
-    Ok(())
+    copy_text_to_clipboard(text).await
 }
 
 async fn read_clipboard() -> Option<String> {
-    if let Ok(output) = Command::new("wl-paste")
-        .arg("--no-newline")
-        .output()
-        .await
-    {
-        if output.status.success() {
-            return Some(String::from_utf8_lossy(&output.stdout).to_string());
-        }
-    }
-    if let Ok(output) = Command::new("xclip")
-        .args(["-o", "-selection", "clipboard"])
-        .output()
-        .await
-    {
-        if output.status.success() {
-            return Some(String::from_utf8_lossy(&output.stdout).to_string());
-        }
-    }
-    None
+    read_clipboard_text().await
 }
 
 async fn clear_clipboard() {
-    let cleared = Command::new("wl-copy")
-        .arg("--clear")
-        .status()
-        .await
-        .map(|s| s.success())
-        .unwrap_or(false);
+    let cleared = run_status_timeout("wl-copy", ["--clear"], 2000).await;
     if !cleared {
         let _ = copy_to_clipboard("").await;
     }
@@ -544,14 +488,11 @@ impl RoasdModule for OtpCaptureModule {
             enabled: st.enabled,
             summary: match &st.active_otp {
                 Some(a) => format!(
-                    "Active OTP ({}) expires in {}s",
-                    a.issuer,
+                    "{} kodu panoda • {} sn sonra silinecek",
+                    if a.issuer.is_empty() || a.issuer == "Unknown" { "Doğrulama" } else { &a.issuer },
                     (a.expires_at - now).num_seconds().max(0)
                 ),
-                None => format!(
-                    "Listening | TTL: {}s | Captured: {}",
-                    st.default_ttl_secs, st.captured_count
-                ),
+                None => format!("Kod bekleniyor • {} kod yakalandı", st.captured_count),
             },
             metrics: json!({
                 "default_ttl_secs": st.default_ttl_secs,

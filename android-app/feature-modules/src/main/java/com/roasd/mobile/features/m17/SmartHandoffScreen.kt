@@ -10,10 +10,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
-import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -26,14 +24,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.roasd.mobile.features.bridge.FeatureBridge
 import com.roasd.mobile.features.bridge.FeatureModuleIds
 import com.roasd.mobile.features.bridge.optLongOrNull
 import com.roasd.mobile.features.bridge.sendJson
-import com.roasd.mobile.features.ui.FeatureCard
-import com.roasd.mobile.features.ui.ModuleHeaderBanner
-import com.roasd.mobile.features.ui.StatusPill
+import com.roasd.mobile.features.ui.CleanActionButton
+import com.roasd.mobile.features.ui.CleanCard
+import com.roasd.mobile.features.ui.CleanStatusPill
 import org.json.JSONObject
 import java.util.UUID
 
@@ -54,21 +53,7 @@ fun SmartHandoffScreen(
     val incoming by bridge.incomingEvents.collectAsState()
 
     var urlInput by remember { mutableStateOf("") }
-    var titleInput by remember { mutableStateOf("") }
-    var timestampInput by remember { mutableStateOf("") }
-    var readingQueue by remember {
-        mutableStateOf(
-            listOf(
-                HandoffReadingItem(
-                    itemId = UUID.randomUUID().toString(),
-                    url = "https://docs.fedoraproject.org/",
-                    title = "Fedora Workstation Documentation",
-                    mediaTimestampSecs = null,
-                    queueForLater = true,
-                ),
-            ),
-        )
-    }
+    var readingQueue by remember { mutableStateOf<List<HandoffReadingItem>>(emptyList()) }
 
     LaunchedEffect(incoming) {
         val env = incoming ?: return@LaunchedEffect
@@ -77,7 +62,7 @@ fun SmartHandoffScreen(
             val item = HandoffReadingItem(
                 itemId = data.optString("item_id", UUID.randomUUID().toString()),
                 url = data.optString("url"),
-                title = data.optString("title", "Paylaşılan Bağlantı"),
+                title = data.optString("title", "Paylaşılan bağlantı"),
                 mediaTimestampSecs = data.optLongOrNull("media_timestamp_secs"),
                 queueForLater = data.optBoolean("queue_for_later", true),
             )
@@ -87,32 +72,14 @@ fun SmartHandoffScreen(
         }
     }
 
-    fun parseTimestampSeconds(raw: String): Long? {
-        val trimmed = raw.trim()
-        if (trimmed.isEmpty()) return null
-        if (":" in trimmed) {
-            val parts = trimmed.split(":").mapNotNull { it.toLongOrNull() }
-            return when (parts.size) {
-                2 -> parts[0] * 60 + parts[1]
-                3 -> parts[0] * 3600 + parts[1] * 60 + parts[2]
-                else -> null
-            }
-        }
-        return trimmed.toLongOrNull()
-    }
-
     fun sendHandoff(queueForLater: Boolean) {
         val cleanUrl = urlInput.trim()
         if (cleanUrl.isEmpty()) return
-        val id = UUID.randomUUID().toString()
-        val secs = parseTimestampSeconds(timestampInput)
-        val cleanTitle = titleInput.trim().ifBlank { cleanUrl.removePrefix("https://").removePrefix("http://").take(42) }
-
         val item = HandoffReadingItem(
-            itemId = id,
+            itemId = UUID.randomUUID().toString(),
             url = cleanUrl,
-            title = cleanTitle,
-            mediaTimestampSecs = secs,
+            title = cleanUrl.removePrefix("https://").removePrefix("http://").take(42),
+            mediaTimestampSecs = null,
             queueForLater = queueForLater,
         )
 
@@ -120,7 +87,7 @@ fun SmartHandoffScreen(
             put("item_id", item.itemId)
             put("url", item.url)
             put("title", item.title)
-            put("media_timestamp_secs", item.mediaTimestampSecs ?: JSONObject.NULL)
+            put("media_timestamp_secs", JSONObject.NULL)
             put("queue_for_later", item.queueForLater)
         }
 
@@ -128,8 +95,6 @@ fun SmartHandoffScreen(
             readingQueue = listOf(item) + readingQueue
         }
         urlInput = ""
-        titleInput = ""
-        timestampInput = ""
     }
 
     fun openOnPhone(item: HandoffReadingItem) {
@@ -154,80 +119,55 @@ fun SmartHandoffScreen(
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
             .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        ModuleHeaderBanner(
-            moduleCode = "M17 · SMART HANDOFF & READING QUEUE",
-            title = "Zaman Damgalı Devam Et & Kuyruk",
-            description = "YouTube veya makaleyi tam kaldığınız saniyeden Fedora'ya gönderin veya çevrimdışı okuma kuyruğunda saklayın.",
-            statusLabel = "${readingQueue.size} Öğe",
-            isActive = true,
-        )
-
-        FeatureCard(
-            title = "Fedora'ya Handoff Gönder",
-            subtitle = "Video saniyesi (örn. 125 veya 2:05) korunarak aktarılır",
+        CleanCard(
+            title = "Bağlantı Gönder",
+            subtitle = "Bir bağlantıyı bilgisayarda açın veya sonra okumak için kaydedin",
         ) {
             OutlinedTextField(
                 value = urlInput,
                 onValueChange = { urlInput = it },
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
-                label = { Text("URL (https://youtube.com/watch?v=…)") },
+                label = { Text("Bağlantı adresi") },
             )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                OutlinedTextField(
-                    value = titleInput,
-                    onValueChange = { titleInput = it },
-                    modifier = Modifier.weight(0.65f),
-                    singleLine = true,
-                    label = { Text("Başlık (isteğe bağlı)") },
-                )
-                OutlinedTextField(
-                    value = timestampInput,
-                    onValueChange = { timestampInput = it },
-                    modifier = Modifier.weight(0.35f),
-                    singleLine = true,
-                    label = { Text("Saniye / dk:sn") },
-                )
-            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Button(
+                CleanActionButton(
+                    label = "Gönder",
                     modifier = Modifier.weight(1f),
                     enabled = urlInput.isNotBlank(),
                     onClick = { sendHandoff(queueForLater = false) },
-                ) {
-                    Text("Fedora'da Aç")
-                }
-                FilledTonalButton(
+                )
+                CleanActionButton(
+                    label = "Listeye Ekle",
+                    isSecondary = true,
                     modifier = Modifier.weight(1f),
                     enabled = urlInput.isNotBlank(),
                     onClick = { sendHandoff(queueForLater = true) },
-                ) {
-                    Text("Kuyruğa Ekle")
-                }
+                )
             }
         }
 
-        FeatureCard(
-            title = "Çevrimdışı Okuma Kuyruğu (${readingQueue.size})",
-            subtitle = "İstediğiniz zaman telefonda veya Fedora'da devam edin",
+        CleanCard(
+            title = "Okuma Listesi",
+            subtitle = if (readingQueue.isEmpty()) "Liste boş" else "${readingQueue.size} kayıt",
         ) {
             if (readingQueue.isEmpty()) {
                 Text(
-                    text = "Okuma kuyruğu boş.",
+                    text = "Kaydettiğiniz bağlantılar burada görünür.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             } else {
-                readingQueue.forEach { item ->
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                readingQueue.forEachIndexed { idx, item ->
+                    if (idx > 0) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -237,23 +177,35 @@ fun SmartHandoffScreen(
                                     text = item.title,
                                     style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                                 Text(
                                     text = item.url,
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
                             item.mediaTimestampSecs?.let { ts ->
-                                StatusPill(label = "${ts / 60}:${"%02d".format(ts % 60)}", active = true)
+                                CleanStatusPill(label = "${ts / 60}:${"%02d".format(ts % 60)}", active = true)
                             }
                         }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilledTonalButton(onClick = { openOnPhone(item) }) {
-                                Text("Telefonda Aç")
-                            }
-                            OutlinedButton(
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            CleanActionButton(
+                                label = "Telefonda Aç",
+                                isSecondary = true,
+                                modifier = Modifier.weight(1f),
+                                onClick = { openOnPhone(item) },
+                            )
+                            CleanActionButton(
+                                label = "Bilgisayarda Aç",
+                                isSecondary = true,
+                                modifier = Modifier.weight(1f),
                                 onClick = {
                                     bridge.sendJson(FeatureModuleIds.M17_SMART_HANDOFF, "handoff_item") {
                                         put("item_id", item.itemId)
@@ -263,9 +215,7 @@ fun SmartHandoffScreen(
                                         put("queue_for_later", false)
                                     }
                                 },
-                            ) {
-                                Text("PC'ye Gönder")
-                            }
+                            )
                         }
                     }
                 }

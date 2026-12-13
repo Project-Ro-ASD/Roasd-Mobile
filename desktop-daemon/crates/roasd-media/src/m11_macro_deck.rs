@@ -7,6 +7,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,6 +28,7 @@ use tracing::{info, warn};
 
 use crate::m06_screen_mirror::command_in_path;
 use crate::m10_wayland_input::CompositeWaylandBackend;
+use crate::run_cmd_status_timeout;
 
 /// Default polling/broadcast interval for live system stats when active.
 pub const STATS_INTERVAL_SECS: u64 = 2;
@@ -392,95 +394,122 @@ impl MacroDeckMonitorModule {
             MacroAction::Shortcut(combo) => {
                 if command_in_path("wtype") {
                     let args = CompositeWaylandBackend::combo_to_wtype_args(combo);
-                    let _ = Command::new("wtype").args(&args).status().await;
+                    let _ = run_cmd_status_timeout("wtype", &args, 2000).await;
                 }
-                Ok(format!("shortcut dispatched: {combo}"))
+                Ok(format!("Kısayol gönderildi: {combo}"))
             }
             MacroAction::MediaControl(kind) => {
                 match kind.as_str() {
                     "play_pause" => {
                         if command_in_path("playerctl") {
-                            let _ = Command::new("playerctl").arg("play-pause").status().await;
+                            let _ = run_cmd_status_timeout("playerctl", ["play-pause"], 2000).await;
                         }
                     }
                     "next" => {
                         if command_in_path("playerctl") {
-                            let _ = Command::new("playerctl").arg("next").status().await;
+                            let _ = run_cmd_status_timeout("playerctl", ["next"], 2000).await;
                         }
                     }
                     "prev" => {
                         if command_in_path("playerctl") {
-                            let _ = Command::new("playerctl").arg("previous").status().await;
+                            let _ = run_cmd_status_timeout("playerctl", ["previous"], 2000).await;
                         }
                     }
                     "mute_mic" => {
                         if command_in_path("wpctl") {
-                            let _ = Command::new("wpctl")
-                                .args(["set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"])
-                                .status()
-                                .await;
+                            let _ = run_cmd_status_timeout(
+                                "wpctl",
+                                ["set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"],
+                                2000,
+                            )
+                            .await;
                         }
                     }
                     "mute_audio" => {
                         if command_in_path("wpctl") {
-                            let _ = Command::new("wpctl")
-                                .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
-                                .status()
-                                .await;
+                            let _ = run_cmd_status_timeout(
+                                "wpctl",
+                                ["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"],
+                                2000,
+                            )
+                            .await;
                         }
                     }
                     "vol_up" => {
                         if command_in_path("wpctl") {
-                            let _ = Command::new("wpctl")
-                                .args(["set-volume", "-l", "1.5", "@DEFAULT_AUDIO_SINK@", "5%+"])
-                                .status()
-                                .await;
+                            let _ = run_cmd_status_timeout(
+                                "wpctl",
+                                ["set-volume", "-l", "1.5", "@DEFAULT_AUDIO_SINK@", "5%+"],
+                                2000,
+                            )
+                            .await;
                         }
                     }
                     "vol_down" => {
                         if command_in_path("wpctl") {
-                            let _ = Command::new("wpctl")
-                                .args(["set-volume", "@DEFAULT_AUDIO_SINK@", "5%-"])
-                                .status()
-                                .await;
+                            let _ = run_cmd_status_timeout(
+                                "wpctl",
+                                ["set-volume", "@DEFAULT_AUDIO_SINK@", "5%-"],
+                                2000,
+                            )
+                            .await;
                         }
                     }
                     _ => {}
                 }
-                Ok(format!("media action executed: {kind}"))
+                Ok(format!("Medya komutu çalıştırıldı: {kind}"))
             }
             MacroAction::SystemAction(kind) => {
                 match kind.as_str() {
                     "lock" => {
                         if command_in_path("loginctl") {
-                            let _ = Command::new("loginctl").arg("lock-session").status().await;
+                            let _ =
+                                run_cmd_status_timeout("loginctl", ["lock-session"], 3000).await;
                         }
                     }
                     "screenshot" => {
                         if command_in_path("gnome-screenshot") {
-                            let _ = Command::new("gnome-screenshot").arg("-i").spawn();
+                            let _ = Command::new("gnome-screenshot")
+                                .arg("-i")
+                                .stdin(Stdio::null())
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .spawn();
                         } else if command_in_path("spectacle") {
-                            let _ = Command::new("spectacle").spawn();
+                            let _ = Command::new("spectacle")
+                                .stdin(Stdio::null())
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .spawn();
                         } else if command_in_path("grim") {
-                            let _ = Command::new("grim").spawn();
+                            let _ = Command::new("grim")
+                                .stdin(Stdio::null())
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .spawn();
                         }
                     }
                     "suspend" => {
                         if command_in_path("systemctl") {
-                            let _ = Command::new("systemctl").arg("suspend").status().await;
+                            let _ = run_cmd_status_timeout("systemctl", ["suspend"], 3000).await;
                         }
                     }
                     _ => {}
                 }
-                Ok(format!("system action executed: {kind}"))
+                Ok(format!("Sistem komutu çalıştırıldı: {kind}"))
             }
             MacroAction::Exec { program, args } => {
                 if !command_in_path(program) && !Path::new(program).is_file() {
                     warn!(program, "M11 macro program not found on PATH");
-                    return Ok(format!("program not found: {program}"));
+                    return Ok(format!("Program bulunamadı: {program}"));
                 }
-                Command::new(program).args(args).spawn()?;
-                Ok(format!("launched {program}"))
+                Command::new(program)
+                    .args(args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()?;
+                Ok(format!("Başlatıldı: {program}"))
             }
         }
     }
@@ -618,16 +647,16 @@ impl RoasdModule for MacroDeckMonitorModule {
         let st = self.state.read().await;
         let summary = match st.lifecycle {
             ModuleState::Active => format!(
-                "{} macros | CPU {:.1}% | RAM {}/{} MB",
+                "{} kısayol • CPU {:.0}% • RAM {}/{} MB",
                 st.buttons.len(),
                 st.latest_stats.cpu_percent,
                 st.latest_stats.ram_used_mb,
                 st.latest_stats.ram_total_mb
             ),
-            ModuleState::Ready => format!("Ready ({} macros)", st.buttons.len()),
-            ModuleState::Inactive => "Inactive".to_string(),
-            ModuleState::Degraded => "Degraded".to_string(),
-            ModuleState::Error => "Macro deck error".to_string(),
+            ModuleState::Ready => format!("{} kısayol hazır", st.buttons.len()),
+            ModuleState::Inactive => "Kapalı".to_string(),
+            ModuleState::Degraded => "Kısıtlı modda".to_string(),
+            ModuleState::Error => "Kısayol hatası".to_string(),
         };
 
         ModuleStatus {

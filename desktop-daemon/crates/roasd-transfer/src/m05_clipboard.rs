@@ -584,10 +584,8 @@ impl RoasdModule for SmartClipboardModule {
             state: guard.state,
             enabled: guard.enabled,
             summary: format!(
-                "{:?} backend • {}/{} history • {} sensitive blocked",
-                guard.backend,
+                "{} öğe geçmişte • {} hassas içerik korundu",
                 guard.history.len(),
-                MAX_HISTORY_ENTRIES,
                 guard.blocked_count
             ),
             metrics: json!({
@@ -925,65 +923,62 @@ async fn detect_clipboard_backend() -> ClipboardBackend {
 }
 
 async fn command_available(bin: &str, args: &[&str]) -> bool {
-    Command::new(bin)
-        .args(args)
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
-        .await
-        .is_ok()
+        .kill_on_drop(true);
+    matches!(
+        tokio::time::timeout(Duration::from_millis(1500), cmd.status()).await,
+        Ok(Ok(_))
+    )
+}
+
+async fn run_clipboard_output(bin: &str, args: &[&str]) -> Option<Vec<u8>> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    match tokio::time::timeout(Duration::from_millis(2000), cmd.output()).await {
+        Ok(Ok(out)) if out.status.success() => Some(out.stdout),
+        _ => None,
+    }
 }
 
 async fn read_system_clipboard(backend: ClipboardBackend) -> Option<(String, Vec<u8>)> {
     match backend {
         ClipboardBackend::Wayland => {
-            let types_out = Command::new("wl-paste")
-                .arg("--list-types")
-                .output()
-                .await
-                .ok()?;
-            if !types_out.status.success() {
-                return None;
-            }
-            let types_str = String::from_utf8_lossy(&types_out.stdout);
+            let types_bytes = run_clipboard_output("wl-paste", &["--list-types"]).await?;
+            let types_str = String::from_utf8_lossy(&types_bytes);
             let mime = choose_preferred_mime(&types_str)?;
 
-            let mut cmd = Command::new("wl-paste");
+            let mut args: Vec<&str> = Vec::with_capacity(3);
             if !mime.starts_with("image/") {
-                cmd.arg("--no-newline");
+                args.push("--no-newline");
             }
-            cmd.arg("--type").arg(&mime);
-            let data = cmd.output().await.ok()?;
-            if !data.status.success() {
-                return None;
-            }
-            Some((normalize_mime(&mime), data.stdout))
+            args.push("--type");
+            args.push(&mime);
+            let data = run_clipboard_output("wl-paste", &args).await?;
+            Some((normalize_mime(&mime), data))
         }
         ClipboardBackend::X11 => {
-            let types_out = Command::new("xclip")
-                .args(["-selection", "clipboard", "-o", "-t", "TARGETS"])
-                .output()
-                .await
-                .ok()?;
-            if !types_out.status.success() {
-                return None;
-            }
-            let types_str = String::from_utf8_lossy(&types_out.stdout);
+            let types_bytes =
+                run_clipboard_output("xclip", &["-selection", "clipboard", "-o", "-t", "TARGETS"])
+                    .await?;
+            let types_str = String::from_utf8_lossy(&types_bytes);
             let target = choose_preferred_x11_target(&types_str)?;
-            let data = Command::new("xclip")
-                .args(["-selection", "clipboard", "-o", "-t", &target])
-                .output()
-                .await
-                .ok()?;
-            if !data.status.success() {
-                return None;
-            }
+            let data =
+                run_clipboard_output("xclip", &["-selection", "clipboard", "-o", "-t", &target])
+                    .await?;
             let mime = if target == "UTF8_STRING" || target == "STRING" {
                 "text/plain".to_string()
             } else {
                 normalize_mime(&target)
             };
-            Some((mime, data.stdout))
+            Some((mime, data))
         }
         ClipboardBackend::Unavailable => None,
     }
@@ -1001,6 +996,7 @@ async fn write_system_clipboard(
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
+            .kill_on_drop(true)
             .spawn()?,
         ClipboardBackend::X11 => {
             let target = if mime_type.starts_with("text/plain") {
@@ -1013,17 +1009,31 @@ async fn write_system_clipboard(
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
+                .kill_on_drop(true)
                 .spawn()?
         }
         ClipboardBackend::Unavailable => return Ok(()),
     };
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(bytes).await?;
-        stdin.shutdown().await?;
+    let write_fut = async {
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(bytes).await?;
+            stdin.shutdown().await?;
+        }
+        let _ = child.wait().await;
+        Ok::<(), std::io::Error>(())
+    };
+
+    match tokio::time::timeout(Duration::from_millis(2000), write_fut).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(ProtoError::Io(e)),
+        Err(_) => {
+            warn!(?backend, "System clipboard write timed out");
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Ok(())
+        }
     }
-    let _ = child.wait().await;
-    Ok(())
 }
 
 fn choose_preferred_mime(list_output: &str) -> Option<String> {

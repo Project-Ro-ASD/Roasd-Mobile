@@ -69,64 +69,64 @@ enum class ModuleId(
     val category: String
 ) {
     @SerialName("m01_multi_transport")
-    M01MultiTransport(1, "m01_multi_transport", "Multi-Transport Fallback (Wi-Fi / BT / USB-ADB)", "A"),
+    M01MultiTransport(1, "m01_multi_transport", "Çoklu Bağlantı", "A"),
 
     @SerialName("m02_resumable_transfer")
-    M02ResumableTransfer(2, "m02_resumable_transfer", "Resumable Chunked File Transfer", "A"),
+    M02ResumableTransfer(2, "m02_resumable_transfer", "Dosya Aktarımı", "A"),
 
     @SerialName("m03_drop_zone_sync")
-    M03DropZoneSync(3, "m03_drop_zone_sync", "Bidirectional Drop Zone Folder Sync", "A"),
+    M03DropZoneSync(3, "m03_drop_zone_sync", "Klasör Eşitleme", "A"),
 
     @SerialName("m04_live_filesystem")
-    M04LiveFilesystem(4, "m04_live_filesystem", "Live Filesystem Mount (WebDAV/FUSE)", "A"),
+    M04LiveFilesystem(4, "m04_live_filesystem", "Dosya Erişimi", "A"),
 
     @SerialName("m05_smart_clipboard")
-    M05SmartClipboard(5, "m05_smart_clipboard", "Smart Rich Clipboard & Privacy Filter", "A"),
+    M05SmartClipboard(5, "m05_smart_clipboard", "Akıllı Pano", "A"),
 
     @SerialName("m06_screen_mirror")
-    M06ScreenMirror(6, "m06_screen_mirror", "Low-Latency Screen & App Mirror (DeX-like)", "B"),
+    M06ScreenMirror(6, "m06_screen_mirror", "Ekran Yansıtma", "B"),
 
     @SerialName("m07_virtual_webcam")
-    M07VirtualWebcam(7, "m07_virtual_webcam", "S24 FE Virtual Webcam (v4l2loopback)", "B"),
+    M07VirtualWebcam(7, "m07_virtual_webcam", "Telefon Kamerası", "B"),
 
     @SerialName("m08_audio_bridge")
-    M08AudioBridge(8, "m08_audio_bridge", "Bidirectional Opus Audio Bridge", "B"),
+    M08AudioBridge(8, "m08_audio_bridge", "Ses Köprüsü", "B"),
 
     @SerialName("m09_pipe_wire_mixer")
-    M09PipeWireMixer(9, "m09_pipe_wire_mixer", "Per-App PipeWire Audio Mixer", "B"),
+    M09PipeWireMixer(9, "m09_pipe_wire_mixer", "Uygulama Sesleri", "B"),
 
     @SerialName("m10_wayland_input")
-    M10WaylandInput(10, "m10_wayland_input", "Wayland Multi-Touch Touchpad & Gyro Pointer", "B"),
+    M10WaylandInput(10, "m10_wayland_input", "Touchpad ve Sunum", "B"),
 
     @SerialName("m11_macro_deck_monitor")
-    M11MacroDeckMonitor(11, "m11_macro_deck_monitor", "Touch Macro Deck & System Monitor", "B"),
+    M11MacroDeckMonitor(11, "m11_macro_deck_monitor", "Kısayollar ve Sistem", "B"),
 
     @SerialName("m12_smart_notifications")
-    M12SmartNotifications(12, "m12_smart_notifications", "DND Sync & Rich Notification Archive", "C"),
+    M12SmartNotifications(12, "m12_smart_notifications", "Bildirimler ve Rahatsız Etme", "C"),
 
     @SerialName("m13_otp_capture")
-    M13OtpCapture(13, "m13_otp_capture", "Operator-Free 2FA/OTP Capture", "C"),
+    M13OtpCapture(13, "m13_otp_capture", "Doğrulama Kodları", "C"),
 
     @SerialName("m14_ble_proximity_lock")
-    M14BleProximityLock(14, "m14_ble_proximity_lock", "BLE Proximity & Biometric Lock/Unlock", "C"),
+    M14BleProximityLock(14, "m14_ble_proximity_lock", "Yakınlık Kilidi", "C"),
 
     @SerialName("m15_battery_thermal")
-    M15BatteryThermal(15, "m15_battery_thermal", "Battery, Thermal & 80% Charge Guard", "C"),
+    M15BatteryThermal(15, "m15_battery_thermal", "Pil ve Sıcaklık", "C"),
 
     @SerialName("m16_localhost_tunnel")
-    M16LocalhostTunnel(16, "m16_localhost_tunnel", "One-Click Localhost Port Tunnel", "D"),
+    M16LocalhostTunnel(16, "m16_localhost_tunnel", "Yerel Site Önizleme", "D"),
 
     @SerialName("m17_smart_handoff")
-    M17SmartHandoff(17, "m17_smart_handoff", "Timestamped Handoff & Reading Queue", "D"),
+    M17SmartHandoff(17, "m17_smart_handoff", "Okuma Listesi", "D"),
 
     @SerialName("m18_offline_ocr_qr")
-    M18OfflineOcrQr(18, "m18_offline_ocr_qr", "Offline On-Device OCR & QR Injector", "D"),
+    M18OfflineOcrQr(18, "m18_offline_ocr_qr", "Belge ve QR Tarayıcı", "D"),
 
     @SerialName("m19_automation_engine")
-    M19AutomationEngine(19, "m19_automation_engine", "Local Event-Action Automation Engine", "D"),
+    M19AutomationEngine(19, "m19_automation_engine", "Otomasyon", "D"),
 
     @SerialName("m20_security_diagnostics")
-    M20SecurityDiagnostics(20, "m20_security_diagnostics", "firewalld Diagnostics & QR TLS/Ed25519 Pairing", "E");
+    M20SecurityDiagnostics(20, "m20_security_diagnostics", "Güvenli Eşleştirme", "E");
 
     companion object {
         fun fromWireName(name: String): ModuleId? {
@@ -147,16 +147,16 @@ enum class ModuleId(
 @Serializable
 enum class TransportKind(val label: String) {
     @SerialName("wifi_lan")
-    WifiLan("Wi-Fi LAN"),
+    WifiLan("Wi-Fi"),
 
     @SerialName("bluetooth_rfcomm")
-    BluetoothRfcomm("Bluetooth RFCOMM"),
+    BluetoothRfcomm("Bluetooth"),
 
     @SerialName("bluetooth_ble")
     BluetoothBle("Bluetooth LE"),
 
     @SerialName("usb_adb")
-    UsbAdb("USB-ADB")
+    UsbAdb("USB")
 }
 
 /**

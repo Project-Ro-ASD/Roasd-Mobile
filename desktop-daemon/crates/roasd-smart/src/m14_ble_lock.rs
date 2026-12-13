@@ -17,7 +17,6 @@ use roasd_proto::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::process::Command;
 use tokio::sync::{watch, Mutex, RwLock};
 use tokio::task::JoinHandle;
 use tokio::time::{interval, Duration};
@@ -226,7 +225,8 @@ impl Default for BleLockState {
         Self {
             enabled: true,
             running: false,
-            auto_lock_enabled: true,
+            // Opt-in only: the desktop is NEVER auto-locked until the user turns on Yakınlık Kilidi.
+            auto_lock_enabled: false,
             session_locked: false,
             tracker: RssiHysteresisTracker::new(ProximityThresholds::default()),
             last_raw_rssi: None,
@@ -307,19 +307,12 @@ pub fn verify_biometric_signature(
 }
 
 async fn run_loginctl(action: &str) -> bool {
-    match Command::new("loginctl").arg(action).status().await {
-        Ok(status) if status.success() => {
-            info!(action = action, "Executed loginctl session action");
-            true
-        }
-        Ok(status) => {
-            warn!(action = action, status = %status, "loginctl returned non-zero status");
-            false
-        }
-        Err(e) => {
-            debug!(action = action, error = %e, "loginctl not available in current environment");
-            false
-        }
+    if crate::run_status_timeout("loginctl", [action], 4000).await {
+        info!(action = action, "Executed loginctl session action");
+        true
+    } else {
+        debug!(action = action, "loginctl unavailable, failed, or timed out");
+        false
     }
 }
 
@@ -373,8 +366,8 @@ impl RoasdModule for BleProximityLockModule {
                             run_loginctl("lock-session").await;
                             let _ = ctx.event_tx.send(DaemonEvent::SystemAlert {
                                 severity: "info".into(),
-                                title: "BLE Proximity Auto-Lock".into(),
-                                message: "S24 FE BLE beacon lost; Fedora session locked.".into(),
+                                title: "Yakınlık kilidi".into(),
+                                message: "Telefon sinyali kayboldu; oturum kilitlendi.".into(),
                             });
                         }
                     }
@@ -435,10 +428,9 @@ impl RoasdModule for BleProximityLockModule {
                     run_loginctl("lock-session").await;
                     let _ = ctx.event_tx.send(DaemonEvent::SystemAlert {
                         severity: "info".into(),
-                        title: "Proximity Lock Triggered".into(),
+                        title: "Yakınlık kilidi".into(),
                         message: format!(
-                            "S24 FE moved to {} ({:.1} dBm). Session locked.",
-                            update.zone.as_str(),
+                            "Telefon uzaklaştı ({:.0} dBm); oturum kilitlendi.",
                             update.smoothed_rssi
                         ),
                     });
@@ -504,8 +496,8 @@ impl RoasdModule for BleProximityLockModule {
                     run_loginctl("unlock-session").await;
                     let _ = ctx.event_tx.send(DaemonEvent::SystemAlert {
                         severity: "info".into(),
-                        title: "Biometric Unlock Approved".into(),
-                        message: "Verified S24 FE Ed25519 biometric signature; Fedora unlocked.".into(),
+                        title: "Kilit açıldı".into(),
+                        message: "Telefon biyometrik onayı doğrulandı; oturum açıldı.".into(),
                     });
                 }
                 Ok(None)
@@ -529,15 +521,19 @@ impl RoasdModule for BleProximityLockModule {
             title: self.id().title().to_string(),
             state,
             enabled: st.enabled,
-            summary: format!(
-                "Zone: {} | RSSI: {} | Session: {}",
-                st.tracker.zone.as_str(),
-                st.tracker
-                    .smoothed_rssi
-                    .map(|v| format!("{v:.1} dBm"))
-                    .unwrap_or_else(|| "n/a".into()),
-                if st.session_locked { "Locked" } else { "Unlocked" }
-            ),
+            summary: if !st.auto_lock_enabled {
+                "Otomatik kilit kapalı".to_string()
+            } else if st.session_locked {
+                "Oturum kilitli".to_string()
+            } else {
+                match st.tracker.zone {
+                    DistanceZone::Immediate | DistanceZone::Near => {
+                        "Telefon yakında • otomatik kilit açık".to_string()
+                    }
+                    DistanceZone::Far => "Telefon uzaklaşıyor • otomatik kilit açık".to_string(),
+                    DistanceZone::Lost => "Telefon sinyali bekleniyor • otomatik kilit açık".to_string(),
+                }
+            },
             metrics: json!({
                 "auto_lock_enabled": st.auto_lock_enabled,
                 "session_locked": st.session_locked,
@@ -566,7 +562,13 @@ impl RoasdModule for BleProximityLockModule {
                     .get("enabled")
                     .and_then(|v| v.as_bool())
                     .ok_or_else(|| ProtoError::Module("missing boolean 'enabled'".into()))?;
-                self.state.write().await.auto_lock_enabled = enabled;
+                let mut st = self.state.write().await;
+                st.auto_lock_enabled = enabled;
+                if enabled {
+                    // Fresh grace window so enabling never instantly locks on a stale beacon.
+                    st.last_seen = Some(Utc::now());
+                    st.tracker.consecutive_away_samples = 0;
+                }
                 Ok(json!({ "auto_lock_enabled": enabled }))
             }
             "set_thresholds" => {

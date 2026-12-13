@@ -1,6 +1,7 @@
 /**
- * Exact TypeScript mirror of `desktop-daemon/crates/roasd-proto/src/lib.rs` & `envelope.rs`.
- * Every ModuleId, TransportKind, DaemonEvent, and Payload matches Serde snake_case tagging.
+ * Protocol mirror of `desktop-daemon/crates/roasd-proto`.
+ * Keeps internal wire names (`m01_multi_transport`..`m20_security_diagnostics`)
+ * intact while exposing clean, user-friendly view models for the UI.
  */
 
 export const ROASD_PORTS = {
@@ -99,21 +100,14 @@ export interface PairingQrPayload {
   public_key_b64: string;
   fingerprint: string;
   pairing_nonce: string;
-  expires_at: string; // RFC3339 UTC timestamp
-}
-
-export interface SyncEntry {
-  relative_path: string;
-  sha256_hex: string;
-  size_bytes: number;
-  modified_unix_ms: number;
+  expires_at: string;
 }
 
 export interface AudioAppStream {
   stream_id: number;
   app_name: string;
   media_name: string;
-  volume: number; // 0.0..=1.5
+  volume: number;
   muted: boolean;
 }
 
@@ -372,9 +366,9 @@ export interface DaemonStatusResponse {
   [key: string]: unknown;
 }
 
-// --- Rich UI View Models covering all 20 Modules ---
+// --- Clean 4-Tab View Models ---
 
-export type SectionId = 'overview' | 'files' | 'media' | 'smart' | 'devtools';
+export type SectionId = 'overview' | 'files' | 'media' | 'smart';
 
 export interface TransferItem {
   id: string;
@@ -382,10 +376,6 @@ export interface TransferItem {
   direction: 'phone_to_pc' | 'pc_to_phone';
   totalBytes: number;
   transferredBytes: number;
-  resumeOffset: number;
-  speedMbps: number;
-  sha256Hex: string;
-  verifiedSha256: boolean;
   status: 'transferring' | 'paused' | 'completed' | 'failed';
 }
 
@@ -393,20 +383,15 @@ export interface DropZoneFolder {
   id: string;
   name: string;
   localPath: string;
-  remotePath: string;
   fileCount: number;
   lastSyncedLabel: string;
   watching: boolean;
-  direction: 'bidirectional' | 'phone_to_pc';
 }
 
 export interface WebDavMountState {
   running: boolean;
   webdavUrl: string;
-  authToken: string;
   rootLabel: string;
-  readOnly: boolean;
-  gioCommand: string;
 }
 
 export interface ClipboardItem {
@@ -416,7 +401,7 @@ export interface ClipboardItem {
   imageDataUrl: string | null;
   sensitive: boolean;
   sourceApp: string;
-  origin: 'fedora' | 's24fe';
+  origin: 'pc' | 'phone';
   timestampLabel: string;
   revealed?: boolean;
 }
@@ -434,8 +419,6 @@ export interface ScreenMirrorState {
 
 export interface VirtualWebcamState {
   active: boolean;
-  devicePath: string;
-  v4l2Loaded: boolean;
   lens: 'back_wide' | 'back_ultrawide' | 'front';
   resolution: string;
   fps: number;
@@ -448,21 +431,13 @@ export interface AudioBridgeState {
   direction: 'phone_to_pc_mic' | 'pc_to_phone_speaker' | 'duplex';
   sampleRate: number;
   channels: number;
-  frameMs: number;
   udpPort: number;
-  latencyMs: number;
 }
 
 export interface WaylandInputState {
-  backend: 'ydotool' | 'wtype' | 'xdg-desktop-portal';
-  connected: boolean;
   pointerSensitivity: number;
-  scrollSpeed: number;
   naturalScroll: boolean;
   gyroLaserActive: boolean;
-  yawDeg: number;
-  pitchDeg: number;
-  rollDeg: number;
 }
 
 export interface NotificationItem {
@@ -472,9 +447,6 @@ export interface NotificationItem {
   title: string;
   body: string;
   timestampLabel: string;
-  accentColor: string;
-  hasThumbnail: boolean;
-  thumbnailDataUrl: string | null;
   dismissed: boolean;
   repliedText?: string;
 }
@@ -483,22 +455,15 @@ export interface OtpItem {
   id: string;
   code: string;
   issuer: string;
-  sourcePackage: string;
   ttlTotal: number;
   ttlRemaining: number;
-  copiedToClipboard: boolean;
 }
 
 export interface BleProximityState {
   enabled: boolean;
-  rssiDbm: number;
-  smoothedRssi: number;
   distanceZone: 'immediate' | 'near' | 'far' | 'lost';
-  lockThresholdDbm: number;
-  unlockThresholdDbm: number;
   biometricRequired: boolean;
   sessionLocked: boolean;
-  lastBiometricApproval: string;
 }
 
 export interface LocalhostTunnelItem {
@@ -506,17 +471,14 @@ export interface LocalhostTunnelItem {
   localPort: number;
   label: string;
   previewUrl: string;
-  lanHost: string;
-  token: string;
   active: boolean;
-  connections: number;
 }
 
 export interface HandoffQueueItem {
   id: string;
   url: string;
   title: string;
-  sourceDevice: 'S24 FE' | 'Fedora';
+  sourceDevice: string;
   mediaTimestampSecs: number | null;
   queueForLater: boolean;
   addedAtLabel: string;
@@ -527,14 +489,6 @@ export interface OcrQrInboxItem {
   kind: 'ocr_text' | 'qr_code' | 'barcode' | 'pdf_scan';
   content: string;
   injected: boolean;
-  timestampLabel: string;
-}
-
-export interface AutomationLogItem {
-  id: string;
-  ruleName: string;
-  trigger: string;
-  actionSummary: string;
   timestampLabel: string;
 }
 

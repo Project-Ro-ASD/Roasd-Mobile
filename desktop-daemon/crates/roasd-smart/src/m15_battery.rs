@@ -18,11 +18,12 @@ use roasd_proto::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::process::Command;
 use tokio::sync::{watch, Mutex, RwLock};
 use tokio::task::JoinHandle;
 use tokio::time::{interval, Duration};
 use tracing::{debug, info};
+
+use crate::{desktop_notify, run_output_timeout};
 
 const HISTORY_LIMIT: usize = 60;
 
@@ -263,16 +264,7 @@ impl BatteryThermalModule {
                 "warning" => "normal",
                 _ => "low",
             };
-            let _ = Command::new("notify-send")
-                .args([
-                    "--app-name",
-                    "Roasd-Mobile",
-                    &format!("--urgency={urgency}"),
-                    &alert.title,
-                    &alert.message,
-                ])
-                .status()
-                .await;
+            desktop_notify(urgency, &alert.title, &alert.message).await;
         }
     }
 }
@@ -361,7 +353,7 @@ fn read_sysfs_battery(root: &Path) -> Option<BatterySnapshot> {
 }
 
 async fn read_upower_battery() -> Option<BatterySnapshot> {
-    let list = Command::new("upower").arg("-e").output().await.ok()?;
+    let list = run_output_timeout("upower", ["-e"], 3000).await?;
     if !list.status.success() {
         return None;
     }
@@ -372,11 +364,7 @@ async fn read_upower_battery() -> Option<BatterySnapshot> {
         .find(|line| line.contains("battery_BAT") || line.contains("battery"))?
         .to_string();
 
-    let info_out = Command::new("upower")
-        .args(["-i", &bat_path])
-        .output()
-        .await
-        .ok()?;
+    let info_out = run_output_timeout("upower", ["-i", bat_path.as_str()], 3000).await?;
     if !info_out.status.success() {
         return None;
     }
@@ -573,13 +561,13 @@ impl RoasdModule for BatteryThermalModule {
         let phone_str = st
             .phone
             .as_ref()
-            .map(|p| format!("S24 FE {}% ({:.1}°C)", p.percent, p.temperature_c))
-            .unwrap_or_else(|| "S24 FE n/a".into());
+            .map(|p| format!("Telefon %{}", p.percent))
+            .unwrap_or_else(|| "Telefon pili bekleniyor".into());
         let laptop_str = st
             .laptop
             .as_ref()
-            .map(|l| format!("Fedora {}%", l.percent))
-            .unwrap_or_else(|| "Fedora AC".into());
+            .map(|l| format!("Bilgisayar %{}", l.percent))
+            .unwrap_or_else(|| "Bilgisayar fişte".into());
         ModuleStatus {
             id: self.id(),
             number: self.id().number(),
@@ -587,7 +575,7 @@ impl RoasdModule for BatteryThermalModule {
             state,
             enabled: st.enabled,
             summary: format!(
-                "{phone_str} | {laptop_str} | Guard: {}%",
+                "{phone_str} • {laptop_str} • Şarj sınırı %{}",
                 st.config.phone_charge_limit_percent
             ),
             metrics: json!({

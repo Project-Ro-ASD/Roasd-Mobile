@@ -7,20 +7,13 @@ import {
   ROASD_PORTS,
 } from '../types/protocol';
 
-export type ConnectionMode = 'connecting' | 'live' | 'demo';
+export type ConnectionMode = 'connecting' | 'live' | 'offline';
 
 export interface RoasdClientCallbacks {
   onModeChange: (mode: ConnectionMode) => void;
   onDaemonEvent: (event: DaemonEvent) => void;
 }
 
-/**
- * Resolves the REST and WebSocket base URLs for `roasd-daemon`.
- * Works seamlessly when:
- *  - Served directly by `roasd-daemon` on http://127.0.0.1:47892
- *  - Running inside Vite dev server (with `/api` & `/ws` proxy)
- *  - Packaged inside Tauri v2 (`tauri://localhost` or `http://tauri.localhost`)
- */
 function resolveDaemonEndpoints(): { httpBase: string; wsUrl: string } {
   const { protocol, hostname, port } = window.location;
   const isDaemonOrigin =
@@ -35,7 +28,6 @@ function resolveDaemonEndpoints(): { httpBase: string; wsUrl: string } {
     };
   }
 
-  // Inside Tauri v2, file://, or external dev server -> connect explicitly to local daemon
   const isViteDev =
     (hostname === '127.0.0.1' || hostname === 'localhost') &&
     (port === '5173' || port === '4173');
@@ -81,7 +73,7 @@ export class RoasdClient {
     }
   }
 
-  private async fetchJson<T>(path: string, init?: RequestInit, timeoutMs = 2200): Promise<T> {
+  private async fetchJson<T>(path: string, init?: RequestInit, timeoutMs = 2500): Promise<T> {
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -119,30 +111,9 @@ export class RoasdClient {
       this.connectWebSocket();
       return { live: true, status, modules };
     } catch {
-      this.setMode('demo');
-      this.scheduleReconnect(12000);
+      this.setMode('offline');
+      this.scheduleReconnect(10000);
       return { live: false };
-    }
-  }
-
-  public async getStatus(): Promise<DaemonStatusResponse | null> {
-    if (this.mode !== 'live') return null;
-    try {
-      return await this.fetchJson<DaemonStatusResponse>('/api/status');
-    } catch {
-      this.setMode('demo');
-      return null;
-    }
-  }
-
-  public async getModules(): Promise<ModuleStatus[] | null> {
-    if (this.mode !== 'live') return null;
-    try {
-      const raw = await this.fetchJson<ModuleStatus[] | { modules: ModuleStatus[] }>('/api/modules');
-      return Array.isArray(raw) ? raw : raw.modules ?? [];
-    } catch {
-      this.setMode('demo');
-      return null;
     }
   }
 
@@ -159,9 +130,9 @@ export class RoasdClient {
     moduleId: ModuleId,
     action: string,
     params: Record<string, unknown> = {},
-  ): Promise<{ ok: boolean; data?: Record<string, unknown>; offlineFallback?: boolean; error?: string }> {
+  ): Promise<{ ok: boolean; data?: Record<string, unknown>; offline?: boolean; error?: string }> {
     if (this.mode !== 'live') {
-      return { ok: true, offlineFallback: true };
+      return { ok: true, offline: true };
     }
     try {
       const data = await this.fetchJson<Record<string, unknown>>(
@@ -201,25 +172,25 @@ export class RoasdClient {
             this.callbacks.onDaemonEvent(parsed);
           }
         } catch {
-          // Ignore malformed keepalive frames
+          // Ignore keepalive frames
         }
       };
 
       ws.onerror = () => {
-        // Handled by onclose
+        // Handled in onclose
       };
 
       ws.onclose = () => {
         this.ws = null;
         if (this.mode === 'live') {
-          this.setMode('demo');
+          this.setMode('offline');
         }
         const delay = Math.min(15000, 2000 * Math.pow(1.6, this.reconnectAttempt));
         this.reconnectAttempt += 1;
         this.scheduleReconnect(delay);
       };
     } catch {
-      this.setMode('demo');
+      this.setMode('offline');
       this.scheduleReconnect(10000);
     }
   }

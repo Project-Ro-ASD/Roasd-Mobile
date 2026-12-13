@@ -33,9 +33,52 @@ pub use m11_macro_deck::{
     SystemStatsSnapshot,
 };
 
+use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 
 use roasd_proto::RoasdModule;
+use tokio::process::Command;
+
+/// Runs a CLI command with a strict timeout, null stdin, and `kill_on_drop(true)`.
+pub(crate) async fn run_cmd_output_timeout<I, S>(
+    bin: &str,
+    args: I,
+    timeout_ms: u64,
+) -> Option<std::process::Output>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    match tokio::time::timeout(Duration::from_millis(timeout_ms), cmd.output()).await {
+        Ok(Ok(out)) => Some(out),
+        _ => None,
+    }
+}
+
+/// Runs a CLI command expecting only exit status, with strict timeout and `kill_on_drop(true)`.
+pub(crate) async fn run_cmd_status_timeout<I, S>(bin: &str, args: I, timeout_ms: u64) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    matches!(
+        tokio::time::timeout(Duration::from_millis(timeout_ms), cmd.status()).await,
+        Ok(Ok(s)) if s.success()
+    )
+}
 
 /// Construct all six media modules (`M06`..=`M11`) with default Fedora-friendly configurations.
 pub fn create_media_modules() -> Vec<Arc<dyn RoasdModule>> {

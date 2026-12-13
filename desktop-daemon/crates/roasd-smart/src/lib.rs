@@ -29,9 +29,129 @@ pub use m18_ocr_qr::OfflineOcrQrModule;
 pub use m19_automation::AutomationEngineModule;
 
 use std::path::PathBuf;
+use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 
 use roasd_proto::RoasdModule;
+use tokio::process::Command;
+
+/// Runs a CLI command with a strict timeout, null stdin, and `kill_on_drop(true)`; returns exit success.
+pub(crate) async fn run_status_timeout<I, S>(bin: &str, args: I, timeout_ms: u64) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    matches!(
+        tokio::time::timeout(Duration::from_millis(timeout_ms), cmd.status()).await,
+        Ok(Ok(s)) if s.success()
+    )
+}
+
+/// Runs a CLI command with a strict timeout and captures stdout/stderr.
+pub(crate) async fn run_output_timeout<I, S>(
+    bin: &str,
+    args: I,
+    timeout_ms: u64,
+) -> Option<std::process::Output>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    match tokio::time::timeout(Duration::from_millis(timeout_ms), cmd.output()).await {
+        Ok(Ok(out)) => Some(out),
+        _ => None,
+    }
+}
+
+/// Non-blocking desktop notification via `notify-send` (3s timeout, silent on missing tool).
+pub(crate) async fn desktop_notify(urgency: &str, title: &str, body: &str) {
+    let urgency_arg = format!("--urgency={urgency}");
+    let _ = run_status_timeout(
+        "notify-send",
+        ["--app-name", "Roasd", urgency_arg.as_str(), title, body],
+        3000,
+    )
+    .await;
+}
+
+/// Pipes `data` into a clipboard CLI (`wl-copy` / `xclip`) with a hard 2.5s timeout.
+async fn pipe_to_clipboard_cmd(bin: &str, args: &[&str], data: &[u8]) -> bool {
+    use tokio::io::AsyncWriteExt;
+
+    let mut child = match Command::new(bin)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+
+    let fut = async {
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(data).await?;
+            stdin.shutdown().await?;
+        }
+        let status = child.wait().await?;
+        Ok::<bool, std::io::Error>(status.success())
+    };
+
+    match tokio::time::timeout(Duration::from_millis(2500), fut).await {
+        Ok(Ok(ok)) => ok,
+        _ => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            false
+        }
+    }
+}
+
+/// Copies text into the Wayland (`wl-copy`) or X11 (`xclip`) clipboard without blocking the runtime.
+pub(crate) async fn copy_text_to_clipboard(text: &str) -> std::io::Result<()> {
+    if pipe_to_clipboard_cmd("wl-copy", &[], text.as_bytes()).await {
+        return Ok(());
+    }
+    if pipe_to_clipboard_cmd("xclip", &["-selection", "clipboard"], text.as_bytes()).await {
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "pano aracı (wl-copy/xclip) kullanılamıyor",
+    ))
+}
+
+/// Reads clipboard text via `wl-paste` / `xclip` with a short timeout.
+pub(crate) async fn read_clipboard_text() -> Option<String> {
+    if let Some(out) = run_output_timeout("wl-paste", ["--no-newline"], 2000).await {
+        if out.status.success() {
+            return Some(String::from_utf8_lossy(&out.stdout).to_string());
+        }
+    }
+    if let Some(out) =
+        run_output_timeout("xclip", ["-o", "-selection", "clipboard"], 2000).await
+    {
+        if out.status.success() {
+            return Some(String::from_utf8_lossy(&out.stdout).to_string());
+        }
+    }
+    None
+}
 
 /// Convenience constructor returning all M12–M19 modules ready for daemon registration.
 pub fn all_smart_modules() -> Vec<Arc<dyn RoasdModule>> {

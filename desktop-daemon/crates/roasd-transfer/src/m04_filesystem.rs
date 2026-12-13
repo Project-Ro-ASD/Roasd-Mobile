@@ -3,8 +3,10 @@
 
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::body::Body;
@@ -298,14 +300,13 @@ impl RoasdModule for LiveFilesystemModule {
         let bytes_written = self.webdav.bytes_written.load(Ordering::Relaxed);
 
         let summary = if guard.state == ModuleState::Active {
-            format!(
-                "WebDAV active on http://127.0.0.1:{}/ ({} reqs{})",
-                port,
-                requests,
-                if read_only { ", read-only" } else { "" }
-            )
+            if read_only {
+                "Canlı dosya erişimi açık (salt okunur)".to_string()
+            } else {
+                "Canlı dosya erişimi açık".to_string()
+            }
         } else {
-            "WebDAV server stopped".to_string()
+            "Kapalı".to_string()
         };
 
         ModuleStatus {
@@ -667,6 +668,10 @@ async fn handle_get_or_head(
                     .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
             }
 
+            if slice_len > MAX_UPLOAD_BYTES as u64 {
+                return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+            }
+
             let mut file = match fs::File::open(target_path).await {
                 Ok(f) => f,
                 Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -712,6 +717,10 @@ async fn handle_get_or_head(
             .header(header::LAST_MODIFIED, last_mod)
             .body(Body::empty())
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+
+    if file_len > MAX_UPLOAD_BYTES as u64 {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     }
 
     match fs::read(target_path).await {
@@ -1020,16 +1029,27 @@ fn generate_session_token() -> String {
 }
 
 async fn run_gio_command(args: &[&str]) -> (bool, String, String) {
-    match Command::new("gio").args(args).output().await {
-        Ok(out) => (
+    let mut cmd = Command::new("gio");
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    match tokio::time::timeout(Duration::from_secs(5), cmd.output()).await {
+        Ok(Ok(out)) => (
             out.status.success(),
             String::from_utf8_lossy(&out.stdout).trim().to_string(),
             String::from_utf8_lossy(&out.stderr).trim().to_string(),
         ),
-        Err(err) => (
+        Ok(Err(err)) => (
             false,
             String::new(),
-            format!("gio command unavailable: {}", err),
+            format!("gio komutu kullanılamıyor: {}", err),
+        ),
+        Err(_) => (
+            false,
+            String::new(),
+            "gio komutu zaman aşımına uğradı".to_string(),
         ),
     }
 }

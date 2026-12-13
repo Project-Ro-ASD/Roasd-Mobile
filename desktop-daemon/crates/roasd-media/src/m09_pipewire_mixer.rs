@@ -14,12 +14,12 @@ use roasd_proto::{
     DaemonEvent, Envelope, ModuleContext, ModuleId, ModuleState, ModuleStatus, Payload, ProtoError,
     ProtoResult, RoasdModule,
 };
-use tokio::process::Command;
 use tokio::sync::{watch, Mutex, RwLock};
 use tokio::task::JoinHandle;
 use tracing::{debug, info};
 
 use crate::m06_screen_mirror::command_in_path;
+use crate::{run_cmd_output_timeout, run_cmd_status_timeout};
 
 /// Minimum and maximum allowed per-application volume gain (`0.0..=1.5`, i.e. 0%–150%).
 pub const MIN_VOLUME: f32 = 0.0;
@@ -286,30 +286,26 @@ impl PipeWireMixerModule {
         let mut queried = false;
 
         if command_in_path("pactl") {
-            match Command::new("pactl")
-                .args(["list", "sink-inputs"])
-                .output()
-                .await
-            {
-                Ok(out) if out.status.success() => {
+            match run_cmd_output_timeout("pactl", ["list", "sink-inputs"], 2000).await {
+                Some(out) if out.status.success() => {
                     let stdout = String::from_utf8_lossy(&out.stdout);
                     streams = parse_pactl_sink_inputs(&stdout);
                     queried = true;
                 }
-                Ok(out) => {
+                Some(out) => {
                     debug!(
                         stderr = %String::from_utf8_lossy(&out.stderr).trim(),
                         "M09 pactl list sink-inputs returned non-zero"
                     );
                 }
-                Err(err) => {
-                    debug!(error = %err, "M09 failed executing pactl");
+                None => {
+                    debug!("M09 pactl list sink-inputs timed out or unavailable");
                 }
             }
         }
 
         if !queried && command_in_path("wpctl") {
-            if let Ok(out) = Command::new("wpctl").arg("status").output().await {
+            if let Some(out) = run_cmd_output_timeout("wpctl", ["status"], 2000).await {
                 if out.status.success() {
                     let stdout = String::from_utf8_lossy(&out.stdout);
                     streams = parse_wpctl_streams(&stdout);
@@ -334,38 +330,22 @@ impl PipeWireMixerModule {
 
         let mut applied = false;
         if command_in_path("pactl") {
-            let vol_ok = Command::new("pactl")
-                .args([
-                    "set-sink-input-volume",
-                    &stream_id.to_string(),
-                    &format!("{pct}%"),
-                ])
-                .status()
-                .await
-                .map(|s| s.success())
-                .unwrap_or(false);
-            let mute_ok = Command::new("pactl")
-                .args(["set-sink-input-mute", &stream_id.to_string(), mute_flag])
-                .status()
-                .await
-                .map(|s| s.success())
-                .unwrap_or(false);
+            let sid = stream_id.to_string();
+            let pct_arg = format!("{pct}%");
+            let vol_ok =
+                run_cmd_status_timeout("pactl", ["set-sink-input-volume", &sid, &pct_arg], 2000)
+                    .await;
+            let mute_ok =
+                run_cmd_status_timeout("pactl", ["set-sink-input-mute", &sid, mute_flag], 2000)
+                    .await;
             applied = vol_ok && mute_ok;
         }
 
         if !applied && command_in_path("wpctl") {
-            let _ = Command::new("wpctl")
-                .args([
-                    "set-volume",
-                    &stream_id.to_string(),
-                    &format!("{clamped:.2}"),
-                ])
-                .status()
-                .await;
-            let _ = Command::new("wpctl")
-                .args(["set-mute", &stream_id.to_string(), mute_flag])
-                .status()
-                .await;
+            let sid = stream_id.to_string();
+            let vol_arg = format!("{clamped:.2}");
+            let _ = run_cmd_status_timeout("wpctl", ["set-volume", &sid, &vol_arg], 2000).await;
+            let _ = run_cmd_status_timeout("wpctl", ["set-mute", &sid, mute_flag], 2000).await;
         }
 
         let mut st = self.state.write().await;
@@ -542,14 +522,14 @@ impl RoasdModule for PipeWireMixerModule {
                                     let ducked_vol = (s.volume * factor).clamp(MIN_VOLUME, MAX_VOLUME);
                                     let pct = (ducked_vol * 100.0).round() as u32;
                                     if command_in_path("pactl") {
-                                        let _ = Command::new("pactl")
-                                            .args([
-                                                "set-sink-input-volume",
-                                                &s.stream_id.to_string(),
-                                                &format!("{pct}%"),
-                                            ])
-                                            .status()
-                                            .await;
+                                        let sid = s.stream_id.to_string();
+                                        let pct_arg = format!("{pct}%");
+                                        let _ = run_cmd_status_timeout(
+                                            "pactl",
+                                            ["set-sink-input-volume", &sid, &pct_arg],
+                                            2000,
+                                        )
+                                        .await;
                                     }
                                 }
                                 let mut st = state_ref.write().await;
@@ -565,14 +545,14 @@ impl RoasdModule for PipeWireMixerModule {
                                 for (stream_id, vol) in orig {
                                     let pct = (vol.clamp(MIN_VOLUME, MAX_VOLUME) * 100.0).round() as u32;
                                     if command_in_path("pactl") {
-                                        let _ = Command::new("pactl")
-                                            .args([
-                                                "set-sink-input-volume",
-                                                &stream_id.to_string(),
-                                                &format!("{pct}%"),
-                                            ])
-                                            .status()
-                                            .await;
+                                        let sid = stream_id.to_string();
+                                        let pct_arg = format!("{pct}%");
+                                        let _ = run_cmd_status_timeout(
+                                            "pactl",
+                                            ["set-sink-input-volume", &sid, &pct_arg],
+                                            2000,
+                                        )
+                                        .await;
                                     }
                                 }
                                 let _ = ctx_clone.event_tx.send(DaemonEvent::SystemAlert {
@@ -654,15 +634,17 @@ impl RoasdModule for PipeWireMixerModule {
     async fn status(&self) -> ModuleStatus {
         let st = self.state.read().await;
         let summary = match st.lifecycle {
-            ModuleState::Active => format!(
-                "{} active audio stream(s){}",
-                st.cached_streams.len(),
-                if st.ducked { " (ducked)" } else { "" }
-            ),
-            ModuleState::Degraded => "PipeWire CLI (pactl/wpctl) unavailable".to_string(),
-            ModuleState::Ready => "Ready".to_string(),
-            ModuleState::Inactive => "Inactive".to_string(),
-            ModuleState::Error => "Mixer error".to_string(),
+            ModuleState::Active => {
+                if st.ducked {
+                    format!("{} uygulama sesi (kısıldı)", st.cached_streams.len())
+                } else {
+                    format!("{} aktif uygulama sesi", st.cached_streams.len())
+                }
+            }
+            ModuleState::Degraded => "Ses denetimi kullanılamıyor".to_string(),
+            ModuleState::Ready => "Hazır".to_string(),
+            ModuleState::Inactive => "Kapalı".to_string(),
+            ModuleState::Error => "Ses karıştırıcı hatası".to_string(),
         };
 
         ModuleStatus {

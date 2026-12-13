@@ -16,11 +16,11 @@ data class DetectedOtp(
 )
 
 /**
- * M13: Operator-free local 2FA/OTP detector scanning incoming notifications in Turkish & English.
+ * Operator-free local 2FA/OTP detector scanning incoming notifications in Turkish & English.
  *
  * Extracts 4–8 digit verification codes with issuer attribution, filters out false positives
  * (years, currency amounts, dates, times, phone numbers), and dispatches `otp_detected`
- * with a strict 60-second clipboard self-destruct TTL to Fedora `roasd-smart`.
+ * with a strict 60-second clipboard self-destruct TTL.
  */
 object OtpExtractor {
     const val DEFAULT_TTL_SECONDS: Int = 60
@@ -93,7 +93,7 @@ object OtpExtractor {
         sourcePackage: String,
         appName: String = "",
         ttlSeconds: Int = DEFAULT_TTL_SECONDS,
-    ): DetectedOtp? {
+    ): DetectedOtp? = runCatching {
         val combined = "$title\n$body".trim()
         if (combined.isBlank()) return null
 
@@ -110,7 +110,7 @@ object OtpExtractor {
             val match = pattern.find(sanitized)
             if (match != null) {
                 val raw = match.groupValues[1]
-                val afterText = sanitized.substring(match.range.last + 1)
+                val afterText = sanitized.substring((match.range.last + 1).coerceAtMost(sanitized.length))
                 if (!isLikelyFalsePositive(raw, afterText)) {
                     candidate = normalizeDigits(raw)
                     break
@@ -122,7 +122,7 @@ object OtpExtractor {
             val allMatches = standaloneDigitTokenRegex.findAll(sanitized)
             for (match in allMatches) {
                 val raw = match.groupValues[1]
-                val afterText = sanitized.substring(match.range.last + 1)
+                val afterText = sanitized.substring((match.range.last + 1).coerceAtMost(sanitized.length))
                 if (!isLikelyFalsePositive(raw, afterText)) {
                     candidate = normalizeDigits(raw)
                     break
@@ -134,13 +134,13 @@ object OtpExtractor {
         if (finalCode.length !in 4..8) return null
 
         val issuer = detectIssuer(title, body, sourcePackage, appName)
-        return DetectedOtp(
+        DetectedOtp(
             code = finalCode,
             issuer = issuer,
             sourcePackage = sourcePackage,
-            ttlSeconds = ttlSeconds,
+            ttlSeconds = ttlSeconds.coerceIn(10, 300),
         )
-    }
+    }.getOrNull()
 
     /**
      * Extracts OTP from a notification and dispatches `otp_detected` immediately via [FeatureBridge].
@@ -155,11 +155,13 @@ object OtpExtractor {
     ): DetectedOtp? {
         val otp = extract(title, body, sourcePackage, appName, ttlSeconds) ?: return null
         recordOtp(otp)
-        bridge.sendJson(FeatureModuleIds.M13_OTP_CAPTURE, "otp_detected") {
-            put("code", otp.code)
-            put("issuer", otp.issuer)
-            put("source_package", otp.sourcePackage)
-            put("ttl_seconds", otp.ttlSeconds)
+        runCatching {
+            bridge.sendJson(FeatureModuleIds.M13_OTP_CAPTURE, "otp_detected") {
+                put("code", otp.code)
+                put("issuer", otp.issuer)
+                put("source_package", otp.sourcePackage)
+                put("ttl_seconds", otp.ttlSeconds)
+            }
         }
         return otp
     }
@@ -193,7 +195,7 @@ object OtpExtractor {
         }
 
         if (appName.isNotBlank()) return appName.trim()
-        return sourcePackage.substringAfterLast('.').replaceFirstChar { it.uppercaseChar() }.ifBlank { "2FA" }
+        return sourcePackage.substringAfterLast('.').replaceFirstChar { it.uppercaseChar() }.ifBlank { "Doğrulama" }
     }
 
     private fun normalizeDigits(raw: String): String = raw.filter { it.isDigit() }

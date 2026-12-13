@@ -19,15 +19,6 @@ export function formatBytes(bytes: number): string {
   return `${val.toFixed(val >= 100 ? 0 : 1)} ${units[idx]}`;
 }
 
-export function formatUptime(secs: number): string {
-  const days = Math.floor(secs / 86400);
-  const hours = Math.floor((secs % 86400) / 3600);
-  const mins = Math.floor((secs % 3600) / 60);
-  if (days > 0) return `${days}g ${hours}s ${mins}d`;
-  if (hours > 0) return `${hours}s ${mins}d`;
-  return `${mins} dk`;
-}
-
 export function formatTimestampSecs(totalSecs: number): string {
   const h = Math.floor(totalSecs / 3600);
   const m = Math.floor((totalSecs % 3600) / 60);
@@ -39,13 +30,12 @@ export function formatTimestampSecs(totalSecs: number): string {
 export function transportLabel(kind: string): string {
   switch (kind) {
     case 'wifi_lan':
-      return 'Wi-Fi LAN';
+      return 'Wi-Fi';
     case 'bluetooth_rfcomm':
-      return 'Bluetooth RFCOMM';
     case 'bluetooth_ble':
-      return 'Bluetooth BLE';
+      return 'Bluetooth';
     case 'usb_adb':
-      return 'USB-C ADB';
+      return 'USB';
     default:
       return kind;
   }

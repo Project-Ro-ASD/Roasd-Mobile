@@ -38,12 +38,12 @@ data class PairingDiagnosticsState(
     val localDevice: DeviceInfo? = null,
     val trustedPeers: List<TrustedPeer> = emptyList(),
     val lastDiagnostics: DiagnosticsReportData? = null,
-    val pairingStatusMessage: String = "Fedora QR kodunu okutun veya JSON yapıştırın",
+    val pairingStatusMessage: String = "Bilgisayardaki QR kodu okutun veya bağlantı kodunu yapıştırın",
     val pendingNonce: String? = null
 )
 
 /**
- * Module M20: QR TLS/Ed25519 Pairing, Trusted Peer Store, and Link Diagnostics.
+ * QR Pairing, Trusted Peer Store, and Connection Health.
  */
 class M20QrPairingDiagnostics(
     private val context: Context,
@@ -65,40 +65,35 @@ class M20QrPairingDiagnostics(
     )
     val state: StateFlow<PairingDiagnosticsState> = _state.asStateFlow()
 
-    /**
-     * Parses a scanned or pasted QR pairing payload, connects to the Fedora host,
-     * and dispatches an Ed25519-signed `PairRequest`.
-     */
-    suspend fun pairFromQrRaw(rawQr: String): Result<PairingQrPayload> {
+    suspend fun pairFromQrRaw(rawQr: String): Result<PairingQrPayload> = runCatching {
         val parsed = RoasdCrypto.parsePairingQrPayload(rawQr)
         val payload = parsed.getOrElse { err ->
-            _state.update { it.copy(pairingStatusMessage = "QR geçersiz: ${err.message}") }
-            return Result.failure(err)
+            _state.update { it.copy(pairingStatusMessage = "Eşleştirme kodu geçersiz veya süresi dolmuş") }
+            throw err
         }
 
         _state.update {
             it.copy(
-                pairingStatusMessage = "${payload.name} (${payload.fingerprint}) bağlanılıyor...",
+                pairingStatusMessage = "${payload.name} cihazına bağlanılıyor...",
                 pendingNonce = payload.pairingNonce
             )
         }
 
         var connected = false
         for (ip in payload.hostIps) {
-            if (connectPeer(ip, payload.port)) {
+            if (runCatching { connectPeer(ip, payload.port) }.getOrDefault(false)) {
                 connected = true
                 break
             }
         }
         if (!connected) {
-            // Try USB-ADB fallback automatically if LAN IP unreachable
-            connected = connectPeer("127.0.0.1", payload.port)
+            connected = runCatching { connectPeer("127.0.0.1", payload.port) }.getOrDefault(false)
         }
 
         if (!connected) {
-            val msg = "Fedora ana bilgisayarına bağlanılamadı (${payload.hostIps.joinToString()})"
+            val msg = "Bilgisayara ulaşılamadı"
             _state.update { it.copy(pairingStatusMessage = msg) }
-            return Result.failure(IllegalStateException(msg))
+            throw IllegalStateException(msg)
         }
 
         pendingNonces[payload.deviceId] = payload
@@ -122,20 +117,22 @@ class M20QrPairingDiagnostics(
         )
 
         _state.update {
-            it.copy(pairingStatusMessage = "Ed25519 eşleştirme isteği gönderildi — onay bekleniyor")
+            it.copy(pairingStatusMessage = "Eşleştirme isteği gönderildi, onay bekleniyor...")
         }
-        return Result.success(payload)
+        payload
     }
 
     suspend fun handleEnvelope(envelope: Envelope) {
-        when (envelope.payload.type) {
-            PayloadTypes.PAIR_RESPONSE -> {
-                val resp = runCatching { envelope.payload.decodeData<PairResponseData>() }.getOrNull() ?: return
-                handlePairResponse(resp)
-            }
-            PayloadTypes.DIAGNOSTICS_REPORT -> {
-                val report = runCatching { envelope.payload.decodeData<DiagnosticsReportData>() }.getOrNull() ?: return
-                _state.update { it.copy(lastDiagnostics = report) }
+        runCatching {
+            when (envelope.payload.type) {
+                PayloadTypes.PAIR_RESPONSE -> {
+                    val resp = runCatching { envelope.payload.decodeData<PairResponseData>() }.getOrNull() ?: return
+                    handlePairResponse(resp)
+                }
+                PayloadTypes.DIAGNOSTICS_REPORT -> {
+                    val report = runCatching { envelope.payload.decodeData<DiagnosticsReportData>() }.getOrNull() ?: return
+                    _state.update { it.copy(lastDiagnostics = report) }
+                }
             }
         }
     }
@@ -146,22 +143,26 @@ class M20QrPairingDiagnostics(
         jitterMs: Float,
         connected: Boolean
     ) {
-        val existing = _state.value.lastDiagnostics
-        val updated = DiagnosticsReportData(
-            firewalldOk = existing?.firewalldOk ?: connected,
-            openPorts = existing?.openPorts?.ifEmpty { RoasdPorts.ALL_PORTS } ?: if (connected) RoasdPorts.ALL_PORTS else emptyList(),
-            activeTransport = activeTransport,
-            rttMs = rttMs,
-            jitterMs = jitterMs,
-            bandwidthMbps = existing?.bandwidthMbps ?: 0f
-        )
-        _state.update { it.copy(lastDiagnostics = updated) }
+        runCatching {
+            val existing = _state.value.lastDiagnostics
+            val updated = DiagnosticsReportData(
+                firewalldOk = existing?.firewalldOk ?: connected,
+                openPorts = existing?.openPorts?.ifEmpty { RoasdPorts.ALL_PORTS } ?: if (connected) RoasdPorts.ALL_PORTS else emptyList(),
+                activeTransport = activeTransport,
+                rttMs = rttMs,
+                jitterMs = jitterMs,
+                bandwidthMbps = existing?.bandwidthMbps ?: 0f
+            )
+            _state.update { it.copy(lastDiagnostics = updated) }
+        }
     }
 
     fun removeTrustedPeer(deviceId: String) {
-        val next = _state.value.trustedPeers.filterNot { it.deviceId == deviceId }
-        saveTrustedPeers(next)
-        _state.update { it.copy(trustedPeers = next) }
+        runCatching {
+            val next = _state.value.trustedPeers.filterNot { it.deviceId == deviceId }
+            saveTrustedPeers(next)
+            _state.update { it.copy(trustedPeers = next) }
+        }
     }
 
     fun isPeerTrusted(deviceId: String, publicKeyB64: String): Boolean {
@@ -171,65 +172,65 @@ class M20QrPairingDiagnostics(
     }
 
     private fun handlePairResponse(resp: PairResponseData) {
-        val pending = pendingNonces.remove(resp.device.deviceId)
-        if (!resp.accepted) {
-            _state.update {
-                it.copy(
-                    pairingStatusMessage = "${resp.device.name} eşleştirme isteğini reddetti",
-                    pendingNonce = null
-                )
-            }
-            return
-        }
-
-        // Verify fingerprint matches public key
-        val computedFp = runCatching { RoasdCrypto.fingerprintFromPubB64(resp.device.publicKeyB64) }.getOrNull()
-        if (computedFp == null || !computedFp.equals(resp.device.fingerprint, ignoreCase = true)) {
-            _state.update {
-                it.copy(
-                    pairingStatusMessage = "Güvenlik uyarısı: Ed25519 parmak izi uyuşmadı!",
-                    pendingNonce = null
-                )
-            }
-            return
-        }
-
-        // Verify signature against pending nonce if present (matching roasd-transport::m20_security)
-        if (pending != null) {
-            val expectedMsg = buildPairResponseMessage(
-                accepted = resp.accepted,
-                device = resp.device,
-                peerDeviceId = identity.deviceId,
-                nonce = pending.pairingNonce
-            )
-            val sigOk = RoasdCrypto.verifyB64(resp.device.publicKeyB64, expectedMsg, resp.signatureB64)
-            if (!sigOk) {
+        runCatching {
+            val pending = pendingNonces.remove(resp.device.deviceId)
+            if (!resp.accepted) {
                 _state.update {
                     it.copy(
-                        pairingStatusMessage = "Güvenlik uyarısı: Ed25519 yanıt imzası doğrulanamadı!",
+                        pairingStatusMessage = "${resp.device.name} eşleştirme isteğini reddetti",
                         pendingNonce = null
                     )
                 }
                 return
             }
-        }
 
-        val trusted = TrustedPeer(
-            deviceId = resp.device.deviceId,
-            name = resp.device.name,
-            os = resp.device.os,
-            publicKeyB64 = resp.device.publicKeyB64,
-            fingerprint = resp.device.fingerprint,
-            lastHostIp = pending?.hostIps?.firstOrNull()
-        )
-        val next = (_state.value.trustedPeers.filterNot { it.deviceId == trusted.deviceId }) + trusted
-        saveTrustedPeers(next)
-        _state.update {
-            it.copy(
-                trustedPeers = next,
-                pairingStatusMessage = "${trusted.name} güvenilir cihaz olarak eşleştirildi",
-                pendingNonce = null
+            val computedFp = runCatching { RoasdCrypto.fingerprintFromPubB64(resp.device.publicKeyB64) }.getOrNull()
+            if (computedFp == null || !computedFp.equals(resp.device.fingerprint, ignoreCase = true)) {
+                _state.update {
+                    it.copy(
+                        pairingStatusMessage = "Güvenlik doğrulaması başarısız oldu",
+                        pendingNonce = null
+                    )
+                }
+                return
+            }
+
+            if (pending != null) {
+                val expectedMsg = buildPairResponseMessage(
+                    accepted = resp.accepted,
+                    device = resp.device,
+                    peerDeviceId = identity.deviceId,
+                    nonce = pending.pairingNonce
+                )
+                val sigOk = RoasdCrypto.verifyB64(resp.device.publicKeyB64, expectedMsg, resp.signatureB64)
+                if (!sigOk) {
+                    _state.update {
+                        it.copy(
+                            pairingStatusMessage = "Güvenlik imzası doğrulanamadı",
+                            pendingNonce = null
+                        )
+                    }
+                    return
+                }
+            }
+
+            val trusted = TrustedPeer(
+                deviceId = resp.device.deviceId,
+                name = resp.device.name,
+                os = resp.device.os,
+                publicKeyB64 = resp.device.publicKeyB64,
+                fingerprint = resp.device.fingerprint,
+                lastHostIp = pending?.hostIps?.firstOrNull()
             )
+            val next = (_state.value.trustedPeers.filterNot { it.deviceId == trusted.deviceId }) + trusted
+            saveTrustedPeers(next)
+            _state.update {
+                it.copy(
+                    trustedPeers = next,
+                    pairingStatusMessage = "${trusted.name} başarıyla eşleştirildi",
+                    pendingNonce = null
+                )
+            }
         }
     }
 

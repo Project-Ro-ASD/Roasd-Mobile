@@ -16,8 +16,9 @@ use roasd_proto::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::process::Command;
 use tokio::sync::{watch, Mutex, RwLock};
+
+use crate::{desktop_notify, run_output_timeout, run_status_timeout};
 use tokio::task::JoinHandle;
 use tokio::time::{interval, Duration};
 use tracing::{debug, info, warn};
@@ -161,11 +162,12 @@ async fn read_host_dnd() -> Option<bool> {
 }
 
 async fn read_gnome_dnd() -> Option<bool> {
-    let output = Command::new("gsettings")
-        .args(["get", "org.gnome.desktop.notifications", "show-banners"])
-        .output()
-        .await
-        .ok()?;
+    let output = run_output_timeout(
+        "gsettings",
+        ["get", "org.gnome.desktop.notifications", "show-banners"],
+        2000,
+    )
+    .await?;
     if !output.status.success() {
         return None;
     }
@@ -179,16 +181,18 @@ async fn read_gnome_dnd() -> Option<bool> {
 
 async fn read_kde_dnd() -> Option<bool> {
     for bin in ["qdbus-qt6", "qdbus", "qdbus-qt5"] {
-        if let Ok(output) = Command::new(bin)
-            .args([
+        if let Some(output) = run_output_timeout(
+            bin,
+            [
                 "org.freedesktop.Notifications",
                 "/org/freedesktop/Notifications",
                 "org.freedesktop.DBus.Properties.Get",
                 "org.freedesktop.Notifications",
                 "Inhibited",
-            ])
-            .output()
-            .await
+            ],
+            2000,
+        )
+        .await
         {
             if output.status.success() {
                 let s = String::from_utf8_lossy(&output.stdout).trim().to_lowercase();
@@ -209,21 +213,21 @@ async fn apply_host_dnd(enabled: bool) {
     match env {
         DesktopEnv::Gnome => {
             let show_banners = if enabled { "false" } else { "true" };
-            match Command::new("gsettings")
-                .args([
+            if run_status_timeout(
+                "gsettings",
+                [
                     "set",
                     "org.gnome.desktop.notifications",
                     "show-banners",
                     show_banners,
-                ])
-                .status()
-                .await
+                ],
+                2500,
+            )
+            .await
             {
-                Ok(s) if s.success() => {
-                    info!(dnd = enabled, "Applied GNOME DND via gsettings");
-                }
-                Ok(s) => warn!(status = %s, "gsettings exited non-zero while applying DND"),
-                Err(e) => debug!(error = %e, "gsettings not available for DND sync"),
+                info!(dnd = enabled, "Applied GNOME DND via gsettings");
+            } else {
+                warn!("gsettings unavailable or failed while applying DND");
             }
         }
         DesktopEnv::Kde => {
@@ -231,17 +235,17 @@ async fn apply_host_dnd(enabled: bool) {
         }
         DesktopEnv::Other => {
             let show_banners = if enabled { "false" } else { "true" };
-            let gnome_ok = Command::new("gsettings")
-                .args([
+            let gnome_ok = run_status_timeout(
+                "gsettings",
+                [
                     "set",
                     "org.gnome.desktop.notifications",
                     "show-banners",
                     show_banners,
-                ])
-                .status()
-                .await
-                .map(|s| s.success())
-                .unwrap_or(false);
+                ],
+                2500,
+            )
+            .await;
             if !gnome_ok {
                 apply_kde_dnd(enabled).await;
             }
@@ -252,29 +256,30 @@ async fn apply_host_dnd(enabled: bool) {
 async fn apply_kde_dnd(enabled: bool) {
     let val = if enabled { "true" } else { "false" };
     for bin in ["qdbus-qt6", "qdbus", "qdbus-qt5"] {
-        if let Ok(status) = Command::new(bin)
-            .args([
+        if run_status_timeout(
+            bin,
+            [
                 "org.freedesktop.Notifications",
                 "/org/freedesktop/Notifications",
                 "org.freedesktop.DBus.Properties.Set",
                 "org.freedesktop.Notifications",
                 "Inhibited",
                 val,
-            ])
-            .status()
-            .await
+            ],
+            2500,
+        )
+        .await
         {
-            if status.success() {
-                info!(dnd = enabled, tool = bin, "Applied KDE DND via qdbus");
-                return;
-            }
+            info!(dnd = enabled, tool = bin, "Applied KDE DND via qdbus");
+            return;
         }
     }
 
     // Fallback to dbus-send if qdbus is unavailable
     let variant_arg = format!("variant:boolean:{val}");
-    if let Err(e) = Command::new("dbus-send")
-        .args([
+    if !run_status_timeout(
+        "dbus-send",
+        [
             "--session",
             "--type=method_call",
             "--dest=org.freedesktop.Notifications",
@@ -282,12 +287,13 @@ async fn apply_kde_dnd(enabled: bool) {
             "org.freedesktop.DBus.Properties.Set",
             "string:org.freedesktop.Notifications",
             "string:Inhibited",
-            &variant_arg,
-        ])
-        .status()
-        .await
+            variant_arg.as_str(),
+        ],
+        2500,
+    )
+    .await
     {
-        debug!(error = %e, "dbus-send failed to apply KDE DND");
+        debug!("dbus-send unavailable or failed to apply KDE DND");
     }
 }
 
@@ -298,17 +304,7 @@ async fn forward_desktop_notification(app_name: &str, title: &str, body: &str) {
     } else {
         format!("[{app_name}] {title}")
     };
-    let result = Command::new("notify-send")
-        .arg("--app-name")
-        .arg("Roasd-Mobile")
-        .arg("--urgency=normal")
-        .arg(&summary)
-        .arg(body)
-        .status()
-        .await;
-    if let Err(e) = result {
-        debug!(error = %e, "notify-send unavailable while forwarding notification");
-    }
+    desktop_notify("normal", &summary, body).await;
 }
 
 #[async_trait]
@@ -486,11 +482,9 @@ impl RoasdModule for SmartNotificationsModule {
             state,
             enabled: st.enabled,
             summary: format!(
-                "DND: {} | Archive: {}/{} | Muted apps: {}",
-                if st.dnd_enabled { "ON" } else { "OFF" },
-                st.archive.len(),
-                ARCHIVE_CAPACITY,
-                st.muted_apps.len()
+                "Rahatsız etme {} • {} bildirim kayıtlı",
+                if st.dnd_enabled { "açık" } else { "kapalı" },
+                st.archive.len()
             ),
             metrics: json!({
                 "dnd_enabled": st.dnd_enabled,
