@@ -671,7 +671,7 @@ impl MacroDeckMonitorModule {
                     }
                     "screenshot" => {
                         let launched = if command_in_path("spectacle") {
-                            spawn_detached("spectacle", ["-b", "-n"])
+                            spawn_detached("spectacle", ["-f", "-g"])
                         } else if command_in_path("gnome-screenshot") {
                             spawn_detached("gnome-screenshot", ["-i"])
                         } else if command_in_path("grim") {
