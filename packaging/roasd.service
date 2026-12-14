@@ -11,7 +11,7 @@ ExecStart=%h/.local/bin/roasd-daemon
 WorkingDirectory=%h
 Environment=RUST_LOG=info,roasd=info
 Environment=ROASD_UI_BIND=127.0.0.1:47892
-Environment=ROASD_UI_DIST=%h/.local/share/roasd/ui
+Environment=ROASD_UI_DIR=%h/.local/share/roasd/ui
 Environment=ROASD_WEBCAM_DEVICE=/dev/video10
 Environment=ROASD_DROPZONE_DIR=%h/RoasdDrop
 Restart=on-failure

@@ -11,7 +11,7 @@ Roasd-Mobile; KDE Connect ve GSConnect'in Wayland, PipeWire, SELinux/`firewalld`
 - **Sıfır Dış Maliyet & Sıfır Bulut:** Ücretli sunucu, SMS/operatör bağımlılığı, abonelik veya üçüncü parti bulut API'si yoktur. Tüm iletişim yerel Wi-Fi LAN, USB-C (ADB) ve Bluetooth donanımı üzerinden cihazlar arasında doğrudan gerçekleşir.
 - **Akıllı Güç Tasarrufu & Otomatik Derin Uyku (Mobil):** `MulticastLock` ve arka plan tarama döngüleri olmadan çalışır; bağlantı kurulduğunda keşif soketi kapanır, uygulama arka plana alındığında 15 saniye içinde otomatik derin uykuya geçerek `%0` CPU tüketir, son uygulamalardan kaydırıldığında (`stopWithTask`) veya üst bardaki **Kapat** düğmesiyle anında ve eksiksiz kapanır.
 - **Eş Zamanlı 3 Vitrin Özelliği (Proje Pazarı Demosu):** Tek hafif TCP bağlantısı üzerinde aynı anda **Wayland Touchpad & Hızlı Masaüstü Kumandası**, **SHA-256 Doğrulamalı Anlık Dosya Gönderimi** (Fedora'da bildirim + Dolphin ile otomatik açılış) ve **Şifre Korumalı Akıllı Ortak Pano** (`wl-copy`/`wl-paste` ↔ Android) sunar.
-- **Masaüstü Bağımsız (KDE Plasma / GNOME / Hyprland / Sway):** Masaüstü eklentilerine bağlı kalmadan doğrudan `roasd-daemon` tarafından sunulan **`http://127.0.0.1:47892`** yerel kontrol paneli (veya Tauri v2 penceresi) ile tüm Fedora ortamlarında aynı deneyimi verir.
+- **Masaüstü Bağımsız (KDE Plasma / GNOME / Hyprland / Sway):** Masaüstü eklentilerine bağlı kalmadan doğrudan `roasd-daemon` tarafından sunulan **`http://127.0.0.1:47892`** yerel Web kontrol paneli ile tüm Fedora ortamlarında aynı deneyimi verir.
 - **Sade Arayüz & Tek Tıkla Bağlantı:** Masaüstünde `@knadh/oat` minimalist tasarım sistemi, Android tarafında ise 3 sekmeli (*Ana Sayfa*, *Aktarım*, *Araçlar*) yalın arayüz ve yerel ağda otomatik keşif + tek tıkla bağlanma akışı sunar.
 - **Önce Gizlilik & Güvenlik:** Ed25519 kimlik doğrulama, TLS 1.3 şifreleme, yalnızca yerel ağ döngüsünde (`127.0.0.1:47892`) çalışan kontrol API'si, şifre yöneticisi pano filtresi ve 60 saniyede otomatik imha edilen 2FA/OTP pano koruması içerir.
 
@@ -90,7 +90,7 @@ Roasd-Mobile/
 │       ├── roasd-media/                  # Ekran yansıtma, Webcam, Ses, PipeWire, Wayland Touchpad
 │       ├── roasd-smart/                  # Makro Deck, Bildirim/DND, OTP, BLE Kilit, Pil, Tünel, Handoff, OCR, Otomasyon
 │       └── roasd-daemon/                 # Ana ikili, HTTP/WS API sunucusu (127.0.0.1:47892)
-├── desktop-ui/                           # @knadh/oat tabanlı sade Web/Tauri v2 kontrol paneli
+├── desktop-ui/                           # @knadh/oat tabanlı sade Web kontrol paneli (Vite + TS)
 ├── android-app/                          # Native Kotlin + Jetpack Compose uygulaması (API 29–34)
 │   ├── app/                              # Ana uygulama, arka plan servisi ve temel modüller
 │   └── feature-modules/                  # Medya, giriş ve akıllı araç modülleri
@@ -150,6 +150,15 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 1. Bilgisayar ve telefon aynı yerel ağdayken Android uygulamasını açın; **Ana Sayfa** sekmesinde Fedora bilgisayarınız otomatik olarak listelenir.
 2. **Tek tıkla bağlan** butonuna dokunun (veya USB-C kablo ile `./scripts/adb-tunnel.sh` çalıştırın).
+
+---
+
+## Güncelleme Geçmişi
+
+Tüm değişiklik detayları için [CHANGELOG.md](CHANGELOG.md) dosyasına bakın.
+
+- **2026-12-14:** Proje Pazarı sürümü tamamlandı — Android otomatik derin uyku (`15 sn` boşta → `%0` CPU), `stopWithTask` + tek tıkla tam kapanma, `MulticastLock`/arka plan ısınma kaynaklarının kaldırılması, 3 eş zamanlı vitrin özelliği (*Touchpad & Hızlı Kumanda*, *Dolphin otomatik açılışlı Anlık Dosya Gönderimi*, *Gizlilik Kalkanlı Ortak Pano*), KDE `spectacle -f -g` ekran görüntüsü düzeltmesi, 36/36 canlı Fedora API `0x500` doğrulaması ve eski/bozuk dosyaların temizlenmesi.
+- **2026-12-13:** 20 modüllü çekirdek ekosistem (Rust `roasd-daemon`, `@knadh/oat` Web UI, Native Kotlin + Compose Android uygulaması), `/dev/uinput` Wayland sürücüsü, `tokio` çerçeve kararlılığı, UDP yayın sınırlandırması ve tüm `HTTP 500` parametre eşitlemeleri tamamlandı.
 
 ---
 
