@@ -252,6 +252,13 @@ fun WaylandTouchpadScreen(
         }
     }
 
+    fun triggerQuickMacro(macroId: String, feedbackLabel: String) {
+        bridge.sendJson(FeatureModuleIds.M11_MACRO_DECK_MONITOR, "macro_trigger") {
+            put("macro_id", macroId)
+        }
+        lastGestureLabel = feedbackLabel
+    }
+
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -446,14 +453,45 @@ fun WaylandTouchpadScreen(
                     label = "Sol Tık",
                     isSecondary = true,
                     modifier = Modifier.weight(1f),
-                    onClick = { sendPointer(PointerEventPacket(fingers = 1, gesture = "tap")) },
+                    onClick = {
+                        sendPointer(PointerEventPacket(fingers = 1, gesture = "tap"))
+                        lastGestureLabel = "Sol tık"
+                    },
                 )
                 CleanActionButton(
                     label = "Sağ Tık",
                     isSecondary = true,
                     modifier = Modifier.weight(1f),
-                    onClick = { sendPointer(PointerEventPacket(fingers = 2, gesture = "right_click")) },
+                    onClick = {
+                        sendPointer(PointerEventPacket(fingers = 2, gesture = "right_click"))
+                        lastGestureLabel = "Sağ tık"
+                    },
                 )
+            }
+        }
+
+        CleanCard(
+            title = "Hızlı Masaüstü Kumandası",
+            subtitle = "Tek dokunuşla bilgisayar kısayolları ve medya kontrolü",
+        ) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                listOf(
+                    Triple("Ekran Görüntüsü", "screenshot", "Ekran görüntüsü alındı"),
+                    Triple("Oynat / Duraklat", "play_pause", "Medya değiştirildi"),
+                    Triple("Ses -", "vol_down", "Ses azaltıldı"),
+                    Triple("Ses +", "vol_up", "Ses artırıldı"),
+                    Triple("Mikrofon", "mute_mic", "Mikrofon değiştirildi"),
+                    Triple("Dosyalar", "files", "Dosyalar açıldı"),
+                ).forEach { (label, macroId, feedback) ->
+                    CleanActionButton(
+                        label = label,
+                        isSecondary = true,
+                        onClick = { triggerQuickMacro(macroId, feedback) },
+                    )
+                }
             }
         }
 

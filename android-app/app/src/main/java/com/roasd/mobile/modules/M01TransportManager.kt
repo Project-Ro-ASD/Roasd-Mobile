@@ -6,9 +6,6 @@ import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothSocket
 import android.content.Context
 import android.content.pm.PackageManager
-import android.net.nsd.NsdManager
-import android.net.nsd.NsdServiceInfo
-import android.net.wifi.WifiManager
 import android.os.Build
 import androidx.core.content.ContextCompat
 import com.roasd.mobile.core.DeviceInfo
@@ -82,11 +79,14 @@ data class TransportStatus(
     val rttMs: Float = 0f,
     val jitterMs: Float = 0f,
     val discoveredPeers: List<DiscoveredPeer> = emptyList(),
+    val isSleeping: Boolean = false,
     val statusMessage: String = "Bağlantı bekleniyor"
 )
 
 /**
- * Multi-Transport Failover Manager (Wi-Fi LAN -> USB -> Bluetooth).
+ * Ultra-low-power Multi-Transport Manager (Wi-Fi LAN -> USB -> Bluetooth).
+ * Zero MulticastLock, zero continuous background retries, stops UDP discovery
+ * once connected, and enters 0%-CPU sleep immediately when idle.
  */
 class M01TransportManager(
     private val context: Context,
@@ -96,9 +96,10 @@ class M01TransportManager(
 ) {
     companion object {
         val ROASD_RFCOMM_UUID: UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
-        private const val CONNECT_TIMEOUT_MS = 2500
-        private const val HEARTBEAT_INTERVAL_MS = 6000L
-        private const val HEARTBEAT_TIMEOUT_MS = 35000L
+        private const val CONNECT_TIMEOUT_MS = 2200
+        private const val HEARTBEAT_INTERVAL_MS = 25_000L
+        private const val HEARTBEAT_TIMEOUT_MS = 75_000L
+        private const val UDP_BROADCAST_INTERVAL_MS = 12_000L
         private const val MAX_RTT_SAMPLES = 20
         private const val PREFS_NAME = "roasd_transport_prefs"
         private const val KEY_LAST_HOST = "last_host"
@@ -139,14 +140,13 @@ class M01TransportManager(
     @Volatile
     private var isStarted: Boolean = false
 
-    private var nsdManager: NsdManager? = null
-    private var nsdListener: NsdManager.DiscoveryListener? = null
-    private var multicastLock: WifiManager.MulticastLock? = null
+    @Volatile
+    private var isSleeping: Boolean = false
 
     private var udpDiscoveryJob: Job? = null
     private var readerJob: Job? = null
     private var heartbeatJob: Job? = null
-    private var autoFailoverJob: Job? = null
+    private var reconnectOnceJob: Job? = null
 
     private class ActiveChannel(
         val transport: TransportKind,
@@ -163,19 +163,72 @@ class M01TransportManager(
 
     fun start() {
         isStarted = true
-        runCatching { startNsdDiscovery() }
-        runCatching { startUdpDiscoveryLoop() }
-        runCatching { startHeartbeatLoop() }
-        runCatching { startAutoFailoverLoop() }
+        isSleeping = false
+        _status.update { it.copy(isSleeping = false) }
+        if (activeConnection == null) {
+            runCatching { startUdpDiscoveryLoop() }
+            tryReconnectOnce()
+        }
+    }
+
+    /**
+     * Pauses all network discovery, heartbeats, and idle sockets so the phone
+     * consumes 0% CPU and zero Wi-Fi radio wakeups while not actively used.
+     */
+    fun pauseForSleep() {
+        isSleeping = true
+        runCatching { reconnectOnceJob?.cancel() }
+        reconnectOnceJob = null
+        runCatching { stopHeartbeatLoop() }
+        runCatching { stopUdpDiscoveryLoop() }
+        runCatching { disconnectInternal("Uyku modunda", restartDiscovery = false) }
+        _status.update { it.copy(isSleeping = true, statusMessage = "Derin uyku (0% güç)") }
+    }
+
+    /**
+     * Wakes cleanly when the user returns to the app: resumes passive LAN discovery
+     * and performs a single lightweight reconnect attempt to the last known PC.
+     */
+    fun resumeFromSleep() {
+        if (!isStarted) {
+            start()
+            return
+        }
+        isSleeping = false
+        _status.update { it.copy(isSleeping = false) }
+        if (activeConnection == null) {
+            runCatching { startUdpDiscoveryLoop() }
+            tryReconnectOnce()
+        }
+    }
+
+    private fun tryReconnectOnce() {
+        if (activeConnection != null || isSleeping) return
+        reconnectOnceJob?.cancel()
+        reconnectOnceJob = scope.launch(Dispatchers.IO) {
+            runCatching {
+                val peer = peersMap.values.maxByOrNull { it.lastSeenMs }
+                if (peer != null && connectTcp(peer.host, peer.port, TransportKind.WifiLan)) {
+                    return@launch
+                }
+                val last = getLastConnectedHost()
+                if (last != null && connectTcp(last.first, last.second, TransportKind.WifiLan)) {
+                    return@launch
+                }
+                // Optional USB ADB reverse check (instant loopback refusal if no cable)
+                connectUsbAdb()
+            }
+        }
     }
 
     fun stop() {
         isStarted = false
-        runCatching { autoFailoverJob?.cancel() }
-        runCatching { heartbeatJob?.cancel() }
-        runCatching { udpDiscoveryJob?.cancel() }
-        runCatching { stopNsdDiscovery() }
-        runCatching { disconnectInternal("Bağlantı kapatıldı") }
+        isSleeping = true
+        runCatching { reconnectOnceJob?.cancel() }
+        reconnectOnceJob = null
+        runCatching { stopHeartbeatLoop() }
+        runCatching { stopUdpDiscoveryLoop() }
+        runCatching { disconnectInternal("Bağlantı kapatıldı", restartDiscovery = false) }
     }
 
     suspend fun connectTcp(
@@ -465,14 +518,17 @@ class M01TransportManager(
     }
 
     private fun attachChannel(channel: ActiveChannel) {
-        disconnectInternal("Bağlanılıyor...")
+        disconnectInternal("Bağlanılıyor...", restartDiscovery = false)
         activeConnection = channel
+        isSleeping = false
         lastPongAtMs = System.currentTimeMillis()
-        // Pause mDNS discovery while connected to avoid background radio/CPU churn
-        runCatching { stopNsdDiscovery() }
+        // Stop UDP discovery completely once connected — zero idle sockets or broadcasts!
+        runCatching { stopUdpDiscoveryLoop() }
+        runCatching { startHeartbeatLoop() }
         _status.update {
             it.copy(
                 connected = true,
+                isSleeping = false,
                 activeTransport = channel.transport,
                 peerHost = channel.host,
                 peerPort = channel.port,
@@ -515,7 +571,8 @@ class M01TransportManager(
         }
     }
 
-    private fun disconnectInternal(reason: String) {
+    private fun disconnectInternal(reason: String, restartDiscovery: Boolean = true) {
+        runCatching { stopHeartbeatLoop() }
         runCatching { readerJob?.cancel() }
         readerJob = null
         runCatching { activeConnection?.close() }
@@ -526,101 +583,32 @@ class M01TransportManager(
                 statusMessage = reason
             )
         }
-        if (isStarted && nsdListener == null) {
-            runCatching { startNsdDiscovery() }
+        if (restartDiscovery && isStarted && !isSleeping) {
+            runCatching { startUdpDiscoveryLoop() }
         }
     }
 
-    private fun startNsdDiscovery() {
-        if (activeConnection != null || nsdListener != null) return
-        runCatching {
-            val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-            multicastLock = runCatching {
-                wifiManager?.createMulticastLock("roasd_mdns_lock")?.apply {
-                    setReferenceCounted(true)
-                    acquire()
-                }
-            }.getOrNull()
-
-            val manager = context.getSystemService(Context.NSD_SERVICE) as? NsdManager ?: return
-            nsdManager = manager
-
-            val listener = object : NsdManager.DiscoveryListener {
-                override fun onDiscoveryStarted(serviceType: String) {}
-                override fun onDiscoveryStopped(serviceType: String) {}
-                override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {}
-                override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
-
-                override fun onServiceFound(serviceInfo: NsdServiceInfo) {
-                    if (activeConnection != null) return
-                    runCatching {
-                        @Suppress("DEPRECATION")
-                        manager.resolveService(serviceInfo, object : NsdManager.ResolveListener {
-                            override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {}
-                            override fun onServiceResolved(resolved: NsdServiceInfo) {
-                                runCatching {
-                                    @Suppress("DEPRECATION")
-                                    val host = resolved.host?.hostAddress ?: return
-                                    val port = resolved.port.takeIf { it > 0 } ?: RoasdPorts.CONTROL_TLS_TCP
-                                    registerDiscoveredPeer(
-                                        DiscoveredPeer(
-                                            deviceId = resolved.serviceName,
-                                            name = resolved.serviceName,
-                                            host = host,
-                                            port = port,
-                                            source = "mdns"
-                                        )
-                                    )
-                                }
-                            }
-                        })
-                    }
-                }
-
-                override fun onServiceLost(serviceInfo: NsdServiceInfo) {
-                    runCatching {
-                        peersMap.remove(serviceInfo.serviceName)
-                        publishPeers()
-                    }
-                }
-            }
-            nsdListener = listener
-            manager.discoverServices(RoasdPorts.MDNS_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
-        }
-    }
-
-    private fun stopNsdDiscovery() {
-        runCatching {
-            val listener = nsdListener
-            if (listener != null) {
-                nsdManager?.stopServiceDiscovery(listener)
-            }
-        }
-        nsdListener = null
-        runCatching {
-            if (multicastLock?.isHeld == true) {
-                multicastLock?.release()
-            }
-        }
-        multicastLock = null
+    private fun stopUdpDiscoveryLoop() {
+        runCatching { udpDiscoveryJob?.cancel() }
+        udpDiscoveryJob = null
     }
 
     private fun startUdpDiscoveryLoop() {
+        if (activeConnection != null || isSleeping || udpDiscoveryJob?.isActive == true) return
         udpDiscoveryJob = scope.launch(Dispatchers.IO) {
             var socket: DatagramSocket? = null
             try {
                 socket = DatagramSocket(null).apply {
                     reuseAddress = true
                     broadcast = true
-                    soTimeout = 3000
+                    soTimeout = 5000
                     bind(InetSocketAddress(RoasdPorts.DISCOVERY_UDP))
                 }
                 val buf = ByteArray(4096)
                 var lastBroadcastMs = 0L
-                while (isActive) {
+                while (isActive && !isSleeping && activeConnection == null) {
                     val now = System.currentTimeMillis()
-                    val broadcastIntervalMs = if (activeConnection != null) 30_000L else 5_000L
-                    if (now - lastBroadcastMs >= broadcastIntervalMs) {
+                    if (now - lastBroadcastMs >= UDP_BROADCAST_INTERVAL_MS) {
                         lastBroadcastMs = now
                         triggerUdpDiscoveryBroadcast()
                     }
@@ -663,7 +651,7 @@ class M01TransportManager(
                             }
                         }
                     } catch (_: java.net.SocketTimeoutException) {
-                        // periodic timeout is expected
+                        // passive timeout while awaiting LAN peer
                     } catch (_: Exception) {
                         // ignore transient receive errors
                     }
@@ -671,42 +659,32 @@ class M01TransportManager(
             } catch (_: CancellationException) {
                 // normal shutdown
             } catch (_: Exception) {
-                // UDP port may be busy or network unavailable; fallback continues via USB/BT
+                // UDP port unavailable
             } finally {
                 runCatching { socket?.close() }
             }
         }
     }
 
-    private fun startHeartbeatLoop() {
-        heartbeatJob = scope.launch(Dispatchers.IO) {
-            while (isActive) {
-                delay(HEARTBEAT_INTERVAL_MS)
-                runCatching {
-                    if (activeConnection != null) {
-                        val now = System.currentTimeMillis()
-                        if (lastPongAtMs > 0L && now - lastPongAtMs > HEARTBEAT_TIMEOUT_MS) {
-                            disconnectInternal("Yeniden bağlanılıyor...")
-                            attemptFailover(_status.value.preferredTransport)
-                        } else {
-                            sendPingNow()
-                        }
-                    }
-                }
-            }
-        }
+    private fun stopHeartbeatLoop() {
+        runCatching { heartbeatJob?.cancel() }
+        heartbeatJob = null
     }
 
-    private fun startAutoFailoverLoop() {
-        autoFailoverJob = scope.launch(Dispatchers.IO) {
-            delay(1500)
-            while (isActive) {
+    private fun startHeartbeatLoop() {
+        stopHeartbeatLoop()
+        heartbeatJob = scope.launch(Dispatchers.IO) {
+            while (isActive && !isSleeping && activeConnection != null) {
+                delay(HEARTBEAT_INTERVAL_MS)
+                if (!isActive || isSleeping || activeConnection == null) break
                 runCatching {
-                    if (activeConnection == null) {
-                        attemptFailover(_status.value.preferredTransport)
+                    val now = System.currentTimeMillis()
+                    if (lastPongAtMs > 0L && now - lastPongAtMs > HEARTBEAT_TIMEOUT_MS) {
+                        disconnectInternal("Bağlantı zaman aşımı")
+                    } else {
+                        sendPingNow()
                     }
                 }
-                delay(8000)
             }
         }
     }

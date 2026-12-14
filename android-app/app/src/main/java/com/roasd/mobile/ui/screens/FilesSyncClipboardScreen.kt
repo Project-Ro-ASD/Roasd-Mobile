@@ -54,23 +54,24 @@ fun FilesSyncClipboardScreen(
     onClearClipboardHistory: () -> Unit
 ) {
     var quickClipText by remember { mutableStateOf("") }
+    var showAdvancedStorage by remember { mutableStateOf(false) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // 1. File Transfer
+        // 1. Showcase Feature #2: Instant Verified File Transfer
         item {
             OatCard {
                 Text(
-                    text = "Dosya Gönder",
+                    text = "Anlık Dosya Gönderimi",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "Bağlantı kopsa bile kaldığı yerden güvenle devam eder.",
+                    text = "SHA-256 doğrulamalı aktarım. Dosya ulaştığında bilgisayarda klasör otomatik açılır.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -80,23 +81,42 @@ fun FilesSyncClipboardScreen(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp)
                 ) {
-                    Text("Dosya Seç ve Gönder")
+                    Text("Dosya Seç ve Bilgisayara Gönder")
                 }
 
                 if (transfers.isNotEmpty()) {
                     Spacer(modifier = Modifier.height(12.dp))
-                    transfers.take(4).forEach { item ->
+                    transfers.take(5).forEach { item ->
                         HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(
-                                text = item.relativePath,
-                                style = MaterialTheme.typography.bodyMedium,
-                                modifier = Modifier.weight(1f)
-                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = item.relativePath,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                val statusText = when (item.status) {
+                                    TransferStatus.COMPLETED -> "Tamamlandı · Bilgisayarda klasör açıldı"
+                                    TransferStatus.TRANSFERRING -> "Gönderiliyor..."
+                                    TransferStatus.VERIFYING -> "SHA-256 doğrulanıyor..."
+                                    TransferStatus.FAILED -> "Aktarım başarısız"
+                                    TransferStatus.CANCELLED -> "İptal edildi"
+                                    else -> "Hazırlanıyor..."
+                                }
+                                Text(
+                                    text = statusText,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (item.status == TransferStatus.FAILED) {
+                                        MaterialTheme.colorScheme.error
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    }
+                                )
+                            }
                             Text(
                                 text = "${(item.progress * 100).toInt()}%",
                                 style = MaterialTheme.typography.labelMedium,
@@ -121,59 +141,7 @@ fun FilesSyncClipboardScreen(
             }
         }
 
-        // 2. Folder Sync & Remote File Access
-        item {
-            OatCard {
-                Text(
-                    text = "Klasör ve Dosya Erişimi",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Spacer(modifier = Modifier.height(10.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Bilgisayardan Dosyalara Göz At", style = MaterialTheme.typography.bodyMedium)
-                        Text(
-                            text = if (webDavState.running) "Paylaşım açık" else "Kapalı",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    Switch(
-                        checked = webDavState.running,
-                        onCheckedChange = onToggleWebDav
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(8.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    OutlinedButton(
-                        onClick = onPickWebDavFolder,
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(10.dp)
-                    ) {
-                        Text("Klasör Seç")
-                    }
-                    OutlinedButton(
-                        onClick = onRescanDropZones,
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(10.dp)
-                    ) {
-                        Text("Eşitle (${dropZones.size})")
-                    }
-                }
-            }
-        }
-
-        // 3. Shared Clipboard
+        // 2. Showcase Feature #3: Smart Shared Clipboard with Privacy Shield
         item {
             OatCard {
                 Row(
@@ -183,15 +151,15 @@ fun FilesSyncClipboardScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Ortak Pano",
+                            text = "Akıllı Ortak Pano",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
                             text = if (blockedCount > 0) {
-                                "Parolalar gizli ($blockedCount engellendi)"
+                                "Gizlilik Kalkanı aktif · $blockedCount gizli içerik engellendi"
                             } else {
-                                "Parolalar otomatik gizlenir"
+                                "Şifre ve API anahtarları otomatik engellenir"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -209,7 +177,7 @@ fun FilesSyncClipboardScreen(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(10.dp)
                 ) {
-                    Text("Panoyu Gönder")
+                    Text("Telefondaki Panoyu Bilgisayara Gönder")
                 }
 
                 Spacer(modifier = Modifier.height(8.dp))
@@ -221,7 +189,7 @@ fun FilesSyncClipboardScreen(
                     OutlinedTextField(
                         value = quickClipText,
                         onValueChange = { quickClipText = it },
-                        placeholder = { Text("Bilgisayara metin gönder...") },
+                        placeholder = { Text("Bilgisayara anında metin gönder...") },
                         singleLine = true,
                         modifier = Modifier.weight(1f)
                     )
@@ -242,27 +210,38 @@ fun FilesSyncClipboardScreen(
 
                 if (clipboardHistory.isNotEmpty()) {
                     Spacer(modifier = Modifier.height(10.dp))
-                    clipboardHistory.take(6).forEach { entry ->
+                    clipboardHistory.take(8).forEach { entry ->
                         HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            val displayPreview = when {
-                                entry.sensitiveBlocked -> "Gizli içerik engellendi"
-                                !entry.text.isNullOrBlank() -> entry.text
-                                !entry.imageB64.isNullOrBlank() -> "Görsel (${entry.mimeType})"
-                                else -> entry.mimeType
+                            Column(modifier = Modifier.weight(1f)) {
+                                val displayPreview = when {
+                                    entry.sensitiveBlocked -> "Gizli içerik engellendi (ağa gönderilmedi)"
+                                    !entry.text.isNullOrBlank() -> entry.text
+                                    !entry.imageB64.isNullOrBlank() -> "Görsel (${entry.mimeType})"
+                                    else -> entry.mimeType
+                                }
+                                Text(
+                                    text = displayPreview,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = if (entry.sensitiveBlocked) {
+                                        MaterialTheme.colorScheme.error
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface
+                                    },
+                                    maxLines = 2
+                                )
+                                Text(
+                                    text = if (entry.fromRemote) "Bilgisayar → Telefon" else "Telefon → Bilgisayar",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
                             }
-                            Text(
-                                text = displayPreview,
-                                style = MaterialTheme.typography.bodyMedium,
-                                maxLines = 2,
-                                modifier = Modifier.weight(1f)
-                            )
                             val raw = entry.text
-                            if (!raw.isNullOrBlank()) {
+                            if (!raw.isNullOrBlank() && !entry.sensitiveBlocked) {
                                 TextButton(onClick = { onCopyClipboardItem(raw) }) {
                                     Text("Kopyala")
                                 }
@@ -271,6 +250,68 @@ fun FilesSyncClipboardScreen(
                     }
                     TextButton(onClick = onClearClipboardHistory) {
                         Text("Geçmişi Temizle")
+                    }
+                }
+            }
+        }
+
+        // 3. Optional Folder & WebDAV Access (collapsed & off by default = 0 battery usage)
+        item {
+            OatCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "İsteğe Bağlı Klasör Erişimi",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = if (webDavState.running) "WebDAV paylaşımı açık" else "Kapalı · Güç tüketmez",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    TextButton(onClick = { showAdvancedStorage = !showAdvancedStorage }) {
+                        Text(if (showAdvancedStorage) "Gizle" else "Aç")
+                    }
+                }
+
+                if (showAdvancedStorage) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Bilgisayardan Dosyalara Göz At", style = MaterialTheme.typography.bodyMedium)
+                        Switch(
+                            checked = webDavState.running,
+                            onCheckedChange = onToggleWebDav
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onPickWebDavFolder,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("Klasör Seç")
+                        }
+                        OutlinedButton(
+                            onClick = onRescanDropZones,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("Eşitle (${dropZones.size})")
+                        }
                     }
                 }
             }

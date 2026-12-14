@@ -3,10 +3,11 @@ package com.roasd.mobile.ui
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -38,6 +39,7 @@ import com.roasd.mobile.ui.screens.FeatureTabHooks
 import com.roasd.mobile.ui.screens.FilesSyncClipboardScreen
 import com.roasd.mobile.ui.screens.PairingDiagnosticsScreen
 import com.roasd.mobile.ui.screens.ToolsTabScreen
+import com.roasd.mobile.ui.screens.TouchpadTabScreen
 
 enum class RoasdTab(
     val route: String,
@@ -45,11 +47,12 @@ enum class RoasdTab(
     val icon: ImageVector
 ) {
     Home("home", "Ana Sayfa", Icons.Rounded.Home),
-    Transfer("transfer", "Aktarım", Icons.Rounded.SwapHoriz),
-    Tools("tools", "Araçlar", Icons.Rounded.GridView)
+    Touchpad("touchpad", "Touchpad", Icons.Rounded.TouchApp),
+    Transfer("transfer", "Dosya & Pano", Icons.Rounded.SwapHoriz)
 }
 
 private const val ROUTE_CONNECT = "connect"
+private const val ROUTE_MORE_TOOLS = "more_tools"
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -57,7 +60,8 @@ fun RoasdNavHost(
     viewModel: RoasdViewModel,
     featureTabHooks: FeatureTabHooks = FeatureTabHooks(),
     onPickFileToSend: () -> Unit,
-    onPickWebDavFolder: () -> Unit
+    onPickWebDavFolder: () -> Unit,
+    onExitApp: () -> Unit = {}
 ) {
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
@@ -73,7 +77,17 @@ fun RoasdNavHost(
     val clipboardBlocked by viewModel.clipboardBlockedCount.collectAsState()
     val pairingState by viewModel.pairingState.collectAsState()
 
-    val isConnectScreen = currentRoute == ROUTE_CONNECT
+    val isSubScreen = currentRoute == ROUTE_CONNECT || currentRoute == ROUTE_MORE_TOOLS
+
+    fun navigateToTab(tab: RoasdTab) {
+        navController.navigate(tab.route) {
+            popUpTo(navController.graph.findStartDestination().id) {
+                saveState = true
+            }
+            launchSingleTop = true
+            restoreState = true
+        }
+    }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -83,7 +97,7 @@ fun RoasdNavHost(
                     containerColor = MaterialTheme.colorScheme.background
                 ),
                 navigationIcon = {
-                    if (isConnectScreen) {
+                    if (isSubScreen) {
                         IconButton(onClick = { navController.popBackStack() }) {
                             Icon(Icons.Rounded.ArrowBack, contentDescription = "Geri")
                         }
@@ -92,16 +106,17 @@ fun RoasdNavHost(
                 title = {
                     Text(
                         text = when (currentRoute) {
-                            RoasdTab.Transfer.route -> "Aktarım"
-                            RoasdTab.Tools.route -> "Araçlar"
+                            RoasdTab.Touchpad.route -> "Touchpad & Kumanda"
+                            RoasdTab.Transfer.route -> "Dosya & Ortak Pano"
                             ROUTE_CONNECT -> "Bağlantı"
+                            ROUTE_MORE_TOOLS -> "Diğer Araçlar"
                             else -> "Roasd"
                         },
                         fontWeight = FontWeight.SemiBold
                     )
                 },
                 actions = {
-                    if (!isConnectScreen) {
+                    if (!isSubScreen) {
                         TextButton(
                             onClick = {
                                 navController.navigate(ROUTE_CONNECT) { launchSingleTop = true }
@@ -117,11 +132,18 @@ fun RoasdNavHost(
                             )
                         }
                     }
+                    IconButton(onClick = onExitApp) {
+                        Icon(
+                            imageVector = Icons.Rounded.PowerSettingsNew,
+                            contentDescription = "Uygulamayı Kapat",
+                            tint = MaterialTheme.colorScheme.error
+                        )
+                    }
                 }
             )
         },
         bottomBar = {
-            if (!isConnectScreen) {
+            if (!isSubScreen) {
                 NavigationBar(
                     containerColor = MaterialTheme.colorScheme.surface
                 ) {
@@ -129,18 +151,7 @@ fun RoasdNavHost(
                         val selected = backStackEntry?.destination?.hierarchy?.any { it.route == tab.route } == true
                         NavigationBarItem(
                             selected = selected,
-                            onClick = {
-                                if (tab == RoasdTab.Tools) {
-                                    pendingToolKey = null
-                                }
-                                navController.navigate(tab.route) {
-                                    popUpTo(navController.graph.findStartDestination().id) {
-                                        saveState = true
-                                    }
-                                    launchSingleTop = true
-                                    restoreState = true
-                                }
-                            },
+                            onClick = { navigateToTab(tab) },
                             icon = { Icon(tab.icon, contentDescription = tab.label) },
                             label = { Text(tab.label) }
                         )
@@ -157,27 +168,26 @@ fun RoasdNavHost(
             composable(RoasdTab.Home.route) {
                 DashboardScreen(
                     transportStatus = transportStatus,
-                    webDavRunning = webDavState.running,
+                    transferCount = transfers.size,
+                    clipboardBlockedCount = clipboardBlocked,
                     onPickFileToSend = onPickFileToSend,
+                    onPushClipboardNow = { viewModel.pushClipboardText("") },
                     onConnectPeer = viewModel::connectHost,
                     onScanNetwork = viewModel::scanNetwork,
                     onOpenConnect = {
                         navController.navigate(ROUTE_CONNECT) { launchSingleTop = true }
                     },
-                    onOpenTransfer = {
-                        navController.navigate(RoasdTab.Transfer.route) {
-                            popUpTo(navController.graph.findStartDestination().id) { saveState = true }
-                            launchSingleTop = true
-                        }
-                    },
-                    onOpenTool = { toolKey ->
-                        pendingToolKey = toolKey
-                        navController.navigate(RoasdTab.Tools.route) {
-                            popUpTo(navController.graph.findStartDestination().id) { saveState = true }
-                            launchSingleTop = true
-                        }
+                    onOpenTouchpad = { navigateToTab(RoasdTab.Touchpad) },
+                    onOpenTransfer = { navigateToTab(RoasdTab.Transfer) },
+                    onOpenMoreTools = {
+                        pendingToolKey = null
+                        navController.navigate(ROUTE_MORE_TOOLS) { launchSingleTop = true }
                     }
                 )
+            }
+
+            composable(RoasdTab.Touchpad.route) {
+                TouchpadTabScreen(hooks = featureTabHooks)
             }
 
             composable(RoasdTab.Transfer.route) {
@@ -200,7 +210,7 @@ fun RoasdNavHost(
                 )
             }
 
-            composable(RoasdTab.Tools.route) {
+            composable(ROUTE_MORE_TOOLS) {
                 ToolsTabScreen(
                     hooks = featureTabHooks,
                     initialToolKey = pendingToolKey

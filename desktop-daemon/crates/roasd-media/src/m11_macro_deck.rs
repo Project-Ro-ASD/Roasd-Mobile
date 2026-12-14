@@ -772,6 +772,7 @@ impl RoasdModule for MacroDeckMonitorModule {
             let mut disks = Disks::new_with_refreshed_list();
             let mut components = Components::new_with_refreshed_list();
             let mut ticker = tokio::time::interval(Duration::from_secs(STATS_INTERVAL_SECS));
+            let mut tick_count: u64 = 0;
 
             info!(interval_secs = STATS_INTERVAL_SECS, "M11 Fedora system monitor loop started");
             loop {
@@ -786,18 +787,23 @@ impl RoasdModule for MacroDeckMonitorModule {
                         if !enabled {
                             continue;
                         }
+                        tick_count = tick_count.wrapping_add(1);
                         let snap = collect_system_stats(&mut sys, &mut disks, &mut components);
                         let status_snapshot = {
                             let mut st = state_ref.write().await;
                             st.latest_stats = snap.clone();
                             Self::build_status(&st)
                         };
-                        let env = Envelope::new(
-                            ModuleId::M11MacroDeckMonitor,
-                            local_device_id.clone(),
-                            snap.into_payload(),
-                        );
-                        let _ = outbound_tx.send(env);
+                        // Keep Desktop UI fresh every 2s, but throttle phone TCP telemetry
+                        // to every 10s so the mobile Wi-Fi radio stays cool and low-power.
+                        if tick_count % 5 == 1 {
+                            let env = Envelope::new(
+                                ModuleId::M11MacroDeckMonitor,
+                                local_device_id.clone(),
+                                snap.into_payload(),
+                            );
+                            let _ = outbound_tx.send(env);
+                        }
                         let _ = event_tx.send(DaemonEvent::ModuleStatusUpdated(status_snapshot));
                     }
                 }

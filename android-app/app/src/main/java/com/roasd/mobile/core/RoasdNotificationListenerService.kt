@@ -48,6 +48,8 @@ class RoasdNotificationListenerService : NotificationListenerService() {
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
+        // Zero CPU/memory overhead while Roasd is asleep or closed
+        if (RoasdServiceRegistry.service.value == null) return
         runCatching {
             if (sbn == null || sbn.packageName == packageName) return
 
@@ -79,6 +81,7 @@ class RoasdNotificationListenerService : NotificationListenerService() {
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
+        if (RoasdServiceRegistry.service.value == null) return
         runCatching {
             if (sbn == null || sbn.packageName == packageName) return
             RoasdNotificationBridge.onNotificationRemoved(sbn, serviceBridge)

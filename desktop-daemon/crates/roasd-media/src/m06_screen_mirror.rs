@@ -343,9 +343,9 @@ impl ScreenMirrorModule {
                         match accepted {
                             Ok((socket, peer_addr)) => {
                                 info!(%peer_addr, "M06 video stream peer connected");
-                                // Single-viewer policy: a new connection replaces the old one
+                                // Single-viewer policy: drop any previous connection task
                                 // (dropping the guard aborts the task and kills its ffplay).
-                                current_conn = None;
+                                drop(current_conn.take());
                                 let conn_state = Arc::clone(&state_ref);
                                 let conn_shutdown = shutdown_rx.clone();
                                 let handle = tokio::spawn(handle_stream_connection(

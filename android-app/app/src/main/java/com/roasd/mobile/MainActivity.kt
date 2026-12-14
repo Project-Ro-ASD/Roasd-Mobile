@@ -16,10 +16,12 @@ import androidx.compose.runtime.remember
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import com.roasd.mobile.core.RoasdCoreService
+import com.roasd.mobile.core.RoasdServiceRegistry
 import com.roasd.mobile.features.FeatureHubScreen
 import com.roasd.mobile.features.FeatureModuleRoute
 import com.roasd.mobile.features.bridge.FeatureBridge
 import com.roasd.mobile.features.bridge.FeatureEnvelope
+import com.roasd.mobile.features.m10.WaylandTouchpadScreen
 import com.roasd.mobile.ui.RoasdNavHost
 import com.roasd.mobile.ui.RoasdViewModel
 import com.roasd.mobile.ui.screens.FeatureTabHooks
@@ -40,11 +42,14 @@ import java.util.UUID
 class MainActivity : FragmentActivity() {
 
     private val viewModel: RoasdViewModel by viewModels()
+    private var userRequestedExit: Boolean = false
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
-        runCatching { RoasdCoreService.start(this) }
+        if (!userRequestedExit) {
+            runCatching { RoasdCoreService.start(this) }
+        }
     }
 
     private val filePickerLauncher = registerForActivityResult(
@@ -117,6 +122,12 @@ class MainActivity : FragmentActivity() {
                     }
                 }
 
+                LaunchedEffect(Unit) {
+                    RoasdServiceRegistry.shutdownEvents.collect {
+                        userRequestedExit = true
+                        finishAndRemoveTask()
+                    }
+                }
                 LaunchedEffect(transportStatus.connected, transportStatus.peerHost) {
                     featureBridge.updateConnection(transportStatus.connected, transportStatus.peerHost)
                 }
@@ -128,6 +139,9 @@ class MainActivity : FragmentActivity() {
 
                 val featureTabHooks = remember(featureBridge) {
                     FeatureTabHooks(
+                        touchpadContent = {
+                            WaylandTouchpadScreen(bridge = featureBridge)
+                        },
                         toolsHubContent = { requestedTool ->
                             val initial = when (requestedTool) {
                                 "screen" -> FeatureModuleRoute.M06_SCREEN_MIRROR
@@ -148,21 +162,42 @@ class MainActivity : FragmentActivity() {
                     viewModel = viewModel,
                     featureTabHooks = featureTabHooks,
                     onPickFileToSend = { runCatching { filePickerLauncher.launch(arrayOf("*/*")) } },
-                    onPickWebDavFolder = { runCatching { safTreePickerLauncher.launch(null) } }
+                    onPickWebDavFolder = { runCatching { safTreePickerLauncher.launch(null) } },
+                    onExitApp = {
+                        userRequestedExit = true
+                        viewModel.shutdownApp(this@MainActivity)
+                        finishAndRemoveTask()
+                    }
                 )
             }
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        if (!userRequestedExit) {
+            runCatching { RoasdCoreService.start(this) }
+            runCatching { viewModel.setAppForeground(true) }
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (!isChangingConfigurations) {
+            runCatching { viewModel.setAppForeground(false) }
+        }
+    }
+
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) {
+        if (hasFocus && !userRequestedExit) {
             runCatching { viewModel.syncClipboardOnFocus() }
         }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        userRequestedExit = false
         handlePairingIntent(intent)
     }
 
@@ -174,18 +209,11 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun requestRuntimePermissionsAndStartService() {
+        // Ask only for notification permission at startup — zero camera/mic/BT popups!
         val needed = buildList {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 add(Manifest.permission.POST_NOTIFICATIONS)
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                add(Manifest.permission.BLUETOOTH_CONNECT)
-                add(Manifest.permission.BLUETOOTH_SCAN)
-                add(Manifest.permission.BLUETOOTH_ADVERTISE)
-            }
-            add(Manifest.permission.CAMERA)
-            add(Manifest.permission.RECORD_AUDIO)
-            add(Manifest.permission.READ_PHONE_STATE)
         }.filter { perm ->
             ContextCompat.checkSelfPermission(this, perm) != PackageManager.PERMISSION_GRANTED
         }

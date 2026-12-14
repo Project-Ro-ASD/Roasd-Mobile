@@ -1,5 +1,6 @@
 package com.roasd.mobile.ui
 
+import android.content.Context
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -7,6 +8,7 @@ import com.roasd.mobile.core.IncomingFeatureEvent
 import com.roasd.mobile.core.ModuleId
 import com.roasd.mobile.core.ModuleState
 import com.roasd.mobile.core.ModuleStatusSnapshot
+import com.roasd.mobile.core.RoasdCoreService
 import com.roasd.mobile.core.RoasdPorts
 import com.roasd.mobile.core.RoasdServiceRegistry
 import com.roasd.mobile.core.TransportKind
@@ -74,8 +76,18 @@ class RoasdViewModel : ViewModel() {
     val incomingFeatureEvents: Flow<IncomingFeatureEvent> = serviceFlow
         .flatMapLatest { svc -> svc?.incomingFeatureEvents ?: emptyFlow() }
 
+    fun setAppForeground(inForeground: Boolean) {
+        RoasdServiceRegistry.updateAppForeground(inForeground)
+    }
+
+    fun shutdownApp(context: Context) {
+        RoasdCoreService.stopCompletely(context)
+    }
+
     fun scanNetwork() {
-        serviceFlow.value?.transportManager?.triggerUdpDiscoveryBroadcast()
+        val tm = serviceFlow.value?.transportManager ?: return
+        tm.resumeFromSleep()
+        tm.triggerUdpDiscoveryBroadcast()
     }
 
     fun requestFailover(preferred: TransportKind? = null) {
@@ -99,7 +111,7 @@ class RoasdViewModel : ViewModel() {
     }
 
     fun rescanDropZones() {
-        serviceFlow.value?.dropZoneModule?.rescanAllZones(broadcastManifest = true)
+        serviceFlow.value?.ensureDropZoneStartedAndRescan()
     }
 
     fun setWebDavSafTree(uri: Uri) {

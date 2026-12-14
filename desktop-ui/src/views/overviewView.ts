@@ -75,6 +75,57 @@ export function renderOverviewView(state: AppState): string {
       </div>
     </section>
 
+    <article class="card" aria-label="Canlı Özellikler">
+      <div class="card-head">
+        <h2>Canlı Özellik Özeti</h2>
+        <span class="badge" data-variant="secondary">Düşük Güç · Eş Zamanlı</span>
+      </div>
+
+      <div class="item-list">
+        <div class="item-row">
+          <div class="item-main">
+            <strong>Touchpad &amp; Hızlı Kumanda</strong>
+            <span class="item-sub">Sanal Wayland imleç, kaydırma ve tek tıkla kısayollar hazır</span>
+          </div>
+          <span class="badge" data-variant="${isConnected ? 'success' : 'secondary'}">${isConnected ? 'Hazır' : 'Bekliyor'}</span>
+        </div>
+
+        <div class="item-row">
+          <div class="item-main">
+            <strong>Anlık Dosya Gönderimi</strong>
+            <span class="item-sub">${
+              state.transfers.length > 0
+                ? `Son aktarım: ${escapeHtml(state.transfers[0].relativePath)} (%${Math.round(
+                    state.transfers[0].totalBytes > 0
+                      ? (state.transfers[0].transferredBytes / state.transfers[0].totalBytes) * 100
+                      : state.transfers[0].status === 'completed'
+                        ? 100
+                        : 0
+                  )})`
+                : 'Gelen dosyalar otomatik bildirimle klasörde açılır'
+            }</span>
+          </div>
+          <button class="small outline" data-action="open-download-dir">Klasörü Aç</button>
+        </div>
+
+        <div class="item-row">
+          <div class="item-main">
+            <strong>Akıllı Ortak Pano</strong>
+            <span class="item-sub">${
+              state.clipboardHistory.length > 0
+                ? escapeHtml(
+                    state.clipboardHistory[0].sensitive
+                      ? 'Gizli içerik korundu'
+                      : (state.clipboardHistory[0].text ?? 'Görsel içerik').slice(0, 56)
+                  )
+                : 'Çift yönlü pano · Şifre ve API anahtarı gizlilik kalkanı açık'
+            }</span>
+          </div>
+          <span class="badge" data-variant="success">${state.clipboardPrivacyFilter ? 'Kalkan Açık' : 'Kalkan Kapalı'}</span>
+        </div>
+      </div>
+    </article>
+
     <article class="card" aria-label="Pil Durumu">
       <div class="card-head">
         <h2>${icon('battery', 18)} Pil Durumu</h2>

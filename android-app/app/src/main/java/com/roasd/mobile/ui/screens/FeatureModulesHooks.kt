@@ -11,11 +11,22 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 
 /**
- * Decoupled hook mounting the unified Araçlar hub from `:feature-modules`.
+ * Decoupled hook mounting Touchpad and optional Araçlar hub from `:feature-modules`.
  */
 data class FeatureTabHooks(
+    val touchpadContent: (@Composable () -> Unit)? = null,
     val toolsHubContent: (@Composable (initialToolKey: String?) -> Unit)? = null
 )
+
+@Composable
+fun TouchpadTabScreen(hooks: FeatureTabHooks) {
+    val content = hooks.touchpadContent
+    if (content != null) {
+        content()
+    } else {
+        ToolsTabScreen(hooks = hooks, initialToolKey = "touchpad")
+    }
+}
 
 @Composable
 fun ToolsTabScreen(
